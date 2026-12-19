@@ -1,0 +1,34 @@
+{
+	"schemaVersion": 1,
+	"id": "aim-analyzer",
+	"version": "${version}",
+	"name": "Aim Analyzer",
+	"description": "Native, read-only PvP aim coaching and post-fight replay inside Minecraft 26.3. Universal mod compatibility.",
+	"authors": [
+		"freezer"
+	],
+	"contact": {
+		"homepage": "https://github.com/WhatsAFreezer/aim-analyzer",
+		"sources": "https://github.com/WhatsAFreezer/aim-analyzer"
+	},
+	"license": "CC0-1.0",
+	"icon": "assets/aim-analyzer/icon.png",
+	"environment": "client",
+	"entrypoints": {
+		"client": [
+			"freezer.aimmod.client.AimAnalyzerClient"
+		]
+	},
+	"mixins": [
+		{
+			"config": "aim-analyzer.client.mixins.json",
+			"environment": "client"
+		}
+	],
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.3",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}

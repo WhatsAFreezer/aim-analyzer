@@ -1,0 +1,12 @@
+{
+	"required": true,
+	"package": "freezer.aimmod.client.mixin",
+	"compatibilityLevel": "JAVA_25",
+	"client": [
+		"EntityTurnMixin",
+		"MinecraftAttackMixin"
+	],
+	"injectors": {
+		"defaultRequire": 1
+	}
+}
