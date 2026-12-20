@@ -175,10 +175,11 @@ public final class MinecraftDraw {
 			int mouseX, int mouseY
 	) {
 		drawInnerBox(g, x, y, w, h);
-		int padL = 28, padR = 10, padT = 16, cdH = 16, padB = 10;
-		int plotBottom = y + h - padB - cdH - 6;
-		int plotH = Math.max(24, plotBottom - (y + padT));
+		int padL = 28, padR = 10, padT = 16, padB = 8;
+		int cdH = h < 85 ? 10 : 16;
 		int cdBottom = y + h - padB;
+		int plotBottom = cdBottom - cdH - 6;
+		int plotH = Math.max(12, plotBottom - (y + padT));
 		int spanX = Math.max(1, w - padL - padR);
 
 		if (swings == null || swings.isEmpty()) {

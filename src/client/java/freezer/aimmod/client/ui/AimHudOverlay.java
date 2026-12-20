@@ -29,7 +29,7 @@ public final class AimHudOverlay {
 
 	public static void extract(GuiGraphicsExtractor g, DeltaTracker deltaTracker) {
 		Minecraft mc = Minecraft.getInstance();
-		if (mc == null || mc.player == null || mc.getDebugOverlay().showDebugScreen()) {
+		if (mc == null || mc.player == null || mc.player.isSpectator() || mc.getDebugOverlay().showDebugScreen()) {
 			return;
 		}
 		if (mc.gui.screen() instanceof HudPositionScreen) {
@@ -52,7 +52,7 @@ public final class AimHudOverlay {
 		AimSessionController ctrl = AimSessionController.get();
 		AimConfig cfg = ctrl.getConfig();
 		SessionRecord sess = ctrl.getCurrentSession();
-		SessionSummary sum = sess != null ? sess.summary : new SessionSummary();
+		SessionSummary sum = (sess != null && sess.summary != null) ? sess.summary : new SessionSummary();
 		int alpha = Math.max(40, Math.min(255, Math.round(opacity * 255))) << 24;
 		int h = currentHeight(cfg);
 
@@ -71,7 +71,7 @@ public final class AimHudOverlay {
 		int gCol = MinecraftDraw.gradeColor(grade);
 		g.text(font, grade, x + 24, y + 8, gCol, true);
 
-		String stats = String.format("%.0f%%  ·  %dx", sum.hitRatePct, sum.longestCombo);
+		String stats = String.format(java.util.Locale.ROOT, "%.0f%%  ·  %dx max", sum.hitRatePct, sum.longestCombo);
 		g.text(font, stats, x + 42, y + 8, MinecraftDraw.TEXT_MAIN, true);
 
 		boolean inSpec = mc.gameMode != null
@@ -84,20 +84,21 @@ public final class AimHudOverlay {
 		int stCol;
 		String stTxt;
 		if (ms == MatchState.IN_MATCH) {
-			if (Boolean.TRUE.equals(ctrl.getMatchGate().getManualOverride())
-					|| cfg.matchGateMode == MatchGateMode.ALWAYS_IN_WORLD) {
-				stTxt = "ON";
+			if (Boolean.TRUE.equals(ctrl.getMatchGate().getManualOverride())) {
+				stTxt = "FORCED";
 				stCol = MinecraftDraw.COL_HIT;
-			} else if (ctrl.getMatchGate().isActivelyFighting(
-					ctrl.getLiveNearestOpponentDist(), ctrl.getLiveMaxReach(), cfg, nowMs)) {
+			} else if (cfg.matchGateMode == MatchGateMode.ALWAYS_IN_WORLD) {
+				stTxt = "REC";
+				stCol = MinecraftDraw.COL_HIT;
+			} else if (ctrl.getMatchGate().isActivelyTrading(cfg, nowMs)) {
 				stTxt = "FIGHT";
 				stCol = MinecraftDraw.COL_HIT;
 			} else {
-				stTxt = "READY";
+				stTxt = "ARMED";
 				stCol = MinecraftDraw.COL_AQUA;
 			}
 		} else {
-			stTxt = ms == MatchState.MANUAL_PAUSED ? "PAUSE" : "LOBBY";
+			stTxt = ms == MatchState.MANUAL_PAUSED ? "PAUSE" : "IDLE";
 			stCol = MinecraftDraw.TEXT_MUTED;
 		}
 		int tw = font.width(stTxt);

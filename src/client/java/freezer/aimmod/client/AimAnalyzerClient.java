@@ -8,6 +8,7 @@ import freezer.aimmod.core.AimModels.MatchGateMode;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
@@ -56,6 +57,9 @@ public class AimAnalyzerClient implements ClientModInitializer {
 				AimSessionController.get().onServerMessage(message)
 		);
 
+		// Clean shutdown flush of debounced sessions and async I/O executor.
+		ClientLifecycleEvents.CLIENT_STOPPING.register(mc -> AimSessionController.get().shutdown());
+
 		// End-of-tick swing completion + keybind handling.
 		ClientTickEvents.END_CLIENT_TICK.register(mc -> {
 			AimSessionController ctrl = AimSessionController.get();
@@ -65,8 +69,7 @@ public class AimAnalyzerClient implements ClientModInitializer {
 				mc.gui.setScreen(new AimAnalyzerScreen());
 			}
 			while (toggleGateKey.consumeClick()) {
-				ctrl.getMatchGate().toggleF8Override();
-				Boolean ov = ctrl.getMatchGate().getManualOverride();
+				Boolean ov = ctrl.toggleF8Override();
 				String msg = ov == null ? "§7Aim Analyzer: §fAuto"
 						: (ov ? "§7Aim Analyzer: §aForce ON" : "§7Aim Analyzer: §cPaused");
 				if (mc.player != null) {
@@ -84,11 +87,9 @@ public class AimAnalyzerClient implements ClientModInitializer {
 							return 1;
 						})
 						.then(ClientCommands.literal("hud").executes(ctx -> {
-							AimSessionController ctrl = AimSessionController.get();
-							ctrl.getConfig().hudEnabled = !ctrl.getConfig().hudEnabled;
-							ctrl.saveConfig();
+							boolean on = AimSessionController.get().toggleHud();
 							ctx.getSource().sendFeedback(Component.literal(
-									"§7Aim Analyzer HUD: " + (ctrl.getConfig().hudEnabled ? "§aON" : "§cOFF")
+									"§7Aim Analyzer HUD: " + (on ? "§aON" : "§cOFF")
 							));
 							return 1;
 						}))
@@ -133,19 +134,34 @@ public class AimAnalyzerClient implements ClientModInitializer {
 							return ok ? 1 : 0;
 						}))
 						.then(ClientCommands.literal("mode")
-								.then(ClientCommands.argument("value", StringArgumentType.word()).executes(ctx -> {
-									String val = StringArgumentType.getString(ctx, "value").toLowerCase(Locale.ROOT);
-									MatchGateMode mode = switch (val) {
-										case "strict", "log" -> MatchGateMode.LOG_STRICT;
-										case "always", "on" -> MatchGateMode.ALWAYS_IN_WORLD;
-										default -> MatchGateMode.SMART_AUTO;
-									};
-									AimSessionController ctrl = AimSessionController.get();
-									ctrl.getConfig().matchGateMode = mode;
-									ctrl.saveConfig();
+								.executes(ctx -> {
+									MatchGateMode mode = AimSessionController.get().cycleMatchGateMode();
 									ctx.getSource().sendFeedback(Component.literal("§7Match gate mode: §b" + mode.label()));
 									return 1;
-								})))
+								})
+								.then(ClientCommands.argument("value", StringArgumentType.word())
+										.suggests((ctx, builder) -> {
+											builder.suggest("auto");
+											builder.suggest("strict");
+											builder.suggest("always");
+											return builder.buildFuture();
+										})
+										.executes(ctx -> {
+											String val = StringArgumentType.getString(ctx, "value").toLowerCase(Locale.ROOT);
+											MatchGateMode mode = switch (val) {
+												case "auto", "smart" -> MatchGateMode.SMART_AUTO;
+												case "strict", "log" -> MatchGateMode.LOG_STRICT;
+												case "always", "on" -> MatchGateMode.ALWAYS_IN_WORLD;
+												default -> null;
+											};
+											if (mode == null) {
+												ctx.getSource().sendFeedback(Component.literal("§cUnknown mode. Use: auto, strict, or always."));
+												return 0;
+											}
+											AimSessionController.get().setMatchGateMode(mode);
+											ctx.getSource().sendFeedback(Component.literal("§7Match gate mode: §b" + mode.label()));
+											return 1;
+										})))
 		));
 	}
 }

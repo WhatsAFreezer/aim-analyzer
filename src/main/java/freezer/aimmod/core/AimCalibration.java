@@ -121,7 +121,7 @@ public final class AimCalibration {
 			}
 		}
 
-		if (matchedSwings >= 40 || matchedSessions >= 2) {
+		if (matchedSwings >= 24 && matchedSessions >= 2) {
 			float avgSensScore = weightedSensScore / Math.max(1, matchedSwings);
 			float avgHitRate = weightedHitRate / Math.max(1, matchedSwings);
 			if (avgSensScore < 0f && (cm360 < 10.0f || s.mcSensPct >= 130)) {
@@ -129,9 +129,8 @@ public final class AimCalibration {
 				report.guidedReason = String.format(Locale.ROOT, "%d%% (%.1f cm/360°) is already fast — avoid raising",
 						s.mcSensPct, cm360);
 			} else if (avgSensScore <= 24.0f && cm360 < 6.0f && avgHitRate < 75.0f) {
-				int target = clamp(Math.round(s.mcSensPct * 0.92f), 5, 200);
-				if (target == s.mcSensPct) target = clamp(s.mcSensPct - 2, 5, 200);
-				if (target == s.mcSensPct) {
+				int target = AimMath.stepMcSensByPhysicalFactor(s.mcSensPct, 0.92f);
+				if (target >= s.mcSensPct) {
 					report.guidedSuggestedSensPct = null;
 					report.guidedReason = String.format(Locale.ROOT, "%.1f cm/360° (min MC sens %d%%)", cm360, s.mcSensPct);
 				} else {
@@ -141,12 +140,8 @@ public final class AimCalibration {
 				}
 			} else if (Math.abs(avgSensScore) >= 24.0f) {
 				int shift = Math.max(4, Math.min(12, Math.round(Math.abs(avgSensScore) / 9.0f)));
-				int signed = avgSensScore > 0 ? -shift : shift;
-				int target = clamp(Math.round(s.mcSensPct * (1.0f + signed / 100.0f)), 5, 200);
-				if (target == s.mcSensPct) {
-					int nudged = clamp(s.mcSensPct + (avgSensScore > 0 ? -2 : 2), 5, 200);
-					target = nudged;
-				}
+				float factor = avgSensScore > 0 ? (1.0f - shift / 100.0f) : (1.0f + shift / 100.0f);
+				int target = AimMath.stepMcSensByPhysicalFactor(s.mcSensPct, factor);
 				if (target == s.mcSensPct) {
 					report.guidedSuggestedSensPct = null;
 					report.guidedReason = String.format(Locale.ROOT, "Already at %d%% sens limit", s.mcSensPct);
@@ -203,7 +198,7 @@ public final class AimCalibration {
 					fix ? "FIX" : "TIP",
 					"ON",
 					"OFF",
-					"View bobbing shifts crosshair pitch while strafing."
+					"Visual camera bobbing can distract crosshair tracking."
 			));
 		} else {
 			report.audits.add(new SettingAudit(
@@ -271,11 +266,11 @@ public final class AimCalibration {
 		int base = clamp(snap != null ? snap.mcSensPct : 100, 5, 200);
 		float cm360 = AimMath.cmPer360(mouseDpi, base / 200.0);
 		// Cubic-aware PSA bracket: step by proportional physical cm/360° change, not raw linear %.
-		int lower1 = stepByPhysicalFactor(base, 0.86f);
-		int lower2 = stepByPhysicalFactor(base, 0.74f);
-		int lower3 = stepByPhysicalFactor(base, 0.64f);
-		int higher1 = stepByPhysicalFactor(base, 1.15f);
-		int higher2 = stepByPhysicalFactor(base, 1.32f);
+		int lower1 = AimMath.stepMcSensByPhysicalFactor(base, 0.86f);
+		int lower2 = AimMath.stepMcSensByPhysicalFactor(base, 0.74f);
+		int lower3 = AimMath.stepMcSensByPhysicalFactor(base, 0.64f);
+		int higher1 = AimMath.stepMcSensByPhysicalFactor(base, 1.15f);
+		int higher2 = AimMath.stepMcSensByPhysicalFactor(base, 1.32f);
 		int[] raw;
 		if (cm360 < 10.0f || base >= 130) {
 			// Already physically fast: only test equal/lower sensitivities.
@@ -285,7 +280,7 @@ public final class AimCalibration {
 		} else if (currentSensScore <= -20f) {
 			raw = new int[] { base, higher1, higher2, lower1 };
 		} else {
-			raw = new int[] { base, lower1, higher1, stepByPhysicalFactor(base, 0.93f) };
+			raw = new int[] { base, lower1, higher1, AimMath.stepMcSensByPhysicalFactor(base, 0.93f) };
 		}
 
 		List<Integer> steps = new ArrayList<>();
@@ -300,22 +295,11 @@ public final class AimCalibration {
 		state.plannedStepsPct = steps;
 		state.currentStepIdx = 0;
 		state.matchesInCurrentStep = 0;
+		state.pendingStepSensPct = null;
 		state.bestStepSensPct = steps.getFirst();
 		state.bestStepScore = -1f;
 		state.lastActionNote = String.format(Locale.ROOT, "Step 1/%d @ %d%%", steps.size(), steps.getFirst());
 		return steps.getFirst();
-	}
-
-	private static int stepByPhysicalFactor(int mcSensPct, float speedFactor) {
-		double s = Math.max(0.0, Math.min(1.0, mcSensPct / 200.0));
-		double f = s * 0.6 + 0.2;
-		double targetF = f * Math.cbrt(Math.max(0.2, speedFactor));
-		double targetS = (targetF - 0.2) / 0.6;
-		int pct = clamp((int) Math.round(targetS * 200.0), 5, 200);
-		if (pct == mcSensPct) {
-			pct = clamp(mcSensPct + (speedFactor >= 1.0f ? 2 : -2), 5, 200);
-		}
-		return pct;
 	}
 
 	public static StepResult onMatchFinished(
@@ -331,21 +315,24 @@ public final class AimCalibration {
 		}
 
 		int curSens = state.plannedStepsPct.get(Math.min(state.currentStepIdx, state.plannedStepsPct.size() - 1));
-		// Ignore matches where the player didn't actually play on the active step sensitivity.
-		if (finishedMatch.mcSensPct != null && Math.abs(finishedMatch.mcSensPct - curSens) > 2) {
+		// Ignore matches where the player didn't actually play on the active step sensitivity (unified ±1% tolerance).
+		if (finishedMatch.mcSensPct != null && Math.abs(finishedMatch.mcSensPct - curSens) > 1) {
 			return new StepResult(StepAction.NO_CHANGE, null, "");
 		}
 
 		state.matchesInCurrentStep++;
 
-		// Evaluate ONLY matches from the active calibration run (never poisoned by historical sessions or Demos!).
+		// Evaluate ONLY matches from the active calibration run (never poisoned by historical sessions, nulls, or Demos!).
 		List<SessionRecord> runPool = new ArrayList<>();
 		for (SessionRecord s : collectValidSessions(finishedMatch, allSessions, 6)) {
-			if (s.startedAtIso != null && state.runStartedAtMs > 0L) {
+			if (state.runStartedAtMs > 0L) {
+				if (s.startedAtIso == null || s.startedAtIso.isBlank()) continue;
 				try {
 					long ts = java.time.Instant.parse(s.startedAtIso).toEpochMilli();
 					if (ts < state.runStartedAtMs - 1000L) continue;
-				} catch (Exception ignored) {}
+				} catch (Exception ignored) {
+					continue;
+				}
 			}
 			runPool.add(s);
 		}
@@ -387,14 +374,15 @@ public final class AimCalibration {
 					if (matchesAnyTested(b.sensPct, testedSet)) testedRanked.add(b);
 				}
 				if (testedRanked.size() >= 2) {
-					int mid = clamp(Math.round((testedRanked.get(0).sensPct + testedRanked.get(1).sensPct) / 2.0f), 5, 200);
+					int mid = AimMath.physicalMidpointMcSensPct(testedRanked.get(0).sensPct, testedRanked.get(1).sensPct);
 					if (!testedSet.contains(mid)) {
 						state.plannedStepsPct.set(state.currentStepIdx, mid);
 					}
 				}
 			}
 			int nextSens = state.plannedStepsPct.get(state.currentStepIdx);
-			String msg = String.format(Locale.ROOT, "Calibration step %d/%d: sens -> %d%%",
+			state.pendingStepSensPct = nextSens;
+			String msg = String.format(Locale.ROOT, "Calibration step %d/%d: try %d%%",
 					state.currentStepIdx + 1, state.plannedStepsPct.size(), nextSens);
 			state.lastActionNote = msg;
 			return new StepResult(StepAction.APPLY_SENS, nextSens, msg);
@@ -402,7 +390,8 @@ public final class AimCalibration {
 
 		state.runActive = false;
 		int winner = state.bestStepSensPct > 0 ? state.bestStepSensPct : state.plannedStepsPct.getFirst();
-		String msg = String.format(Locale.ROOT, "Calibration done! Locked best sens: %d%% (%.1f score)",
+		state.pendingStepSensPct = winner;
+		String msg = String.format(Locale.ROOT, "Calibration done! Best sens: %d%% (%.1f score)",
 				winner, Math.max(0f, state.bestStepScore));
 		state.lastActionNote = msg;
 		return new StepResult(StepAction.COMPLETED_LOCK_BEST, winner, msg);
@@ -492,7 +481,7 @@ public final class AimCalibration {
 
 	private static boolean matchesAnyTested(int sensPct, Set<Integer> testedSet) {
 		for (int t : testedSet) {
-			if (Math.abs(t - sensPct) <= 2) return true;
+			if (Math.abs(t - sensPct) <= 1) return true;
 		}
 		return false;
 	}

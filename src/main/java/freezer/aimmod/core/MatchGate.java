@@ -3,6 +3,7 @@ package freezer.aimmod.core;
 import freezer.aimmod.core.AimModels.*;
 
 import java.util.*;
+import java.util.regex.Pattern;
 
 /**
  * Pure-Java native Match & Lobby gate with 2.5s retroactive pre-hit staging buffer.
@@ -11,6 +12,11 @@ import java.util.*;
  */
 public final class MatchGate {
 	private static final long ACTIVE_FIGHT_HOLD_MS = 3500L;
+	private static final Pattern COUNTDOWN_NUM_PATTERN = Pattern.compile("[1-5](!|\\.)?");
+	private static final Pattern LOBBY_FIGHTING_PATTERN = Pattern.compile("(?s).*fighting:\\s*\\d+.*");
+	private static final Pattern WHITESPACE_PATTERN = Pattern.compile("\\s+");
+	private static final Pattern FIELD_SPLIT_PATTERN = Pattern.compile("[|•,]");
+	private static final Pattern TRAILING_PUNCT_PATTERN = Pattern.compile("[!.]+$");
 
 	private boolean logInMatch;
 	private long combatArmedUntilMs = -1L;
@@ -34,6 +40,10 @@ public final class MatchGate {
 			"compass", "clock", "nether_star", "book", "paper", "player_head",
 			"name_tag", "barrier", "comparator", "repeater", "redstone",
 			"_dye", "glass_pane", "painting", "filled_map", "minecraft:map"
+	};
+
+	private static final String[] STRICT_PEARL_LOBBY_ITEMS = {
+			"nether_star", "barrier", "clock", "player_head", "name_tag", "comparator", "repeater"
 	};
 
 	private static final String[] STRONG_DUEL_CUES = {
@@ -65,6 +75,16 @@ public final class MatchGate {
 		if (itemId == null || itemId.isBlank()) return false;
 		String lower = itemId.toLowerCase(Locale.ROOT);
 		for (String kw : LOBBY_ITEM_KEYWORDS) {
+			if (lower.contains(kw)) return true;
+		}
+		return false;
+	}
+
+	/** Stricter subset used for pearl-safe disarm so Hoplite/UHC compasses & books never kill a duel. */
+	public static boolean isStrictLobbyItem(String itemId) {
+		if (itemId == null || itemId.isBlank()) return false;
+		String lower = itemId.toLowerCase(Locale.ROOT);
+		for (String kw : STRICT_PEARL_LOBBY_ITEMS) {
 			if (lower.contains(kw)) return true;
 		}
 		return false;
@@ -123,8 +143,9 @@ public final class MatchGate {
 		int colon = clean.indexOf(": ");
 		if (colon > 0) {
 			String prefix = clean.substring(0, colon).trim();
-			int words = prefix.split("\\s+").length;
-			if (words <= 3 && (prefix.startsWith("[") || prefix.matches("[A-Za-z0-9_-]+"))) {
+			int words = WHITESPACE_PATTERN.split(prefix).length;
+			// Reject short chat prefixes including Unicode badges (e.g. "★ Player: victory!") to block spoofed system lines.
+			if (words <= 4) {
 				return true;
 			}
 		}
@@ -152,7 +173,9 @@ public final class MatchGate {
 		String kit = extractField(clean, "kit:", "mode:");
 		if (kit != null) { kitName = kit; metaExtracted = true; }
 
-		boolean prev = logInMatch;
+		boolean wasInMatch = logInMatch
+				|| (nowMs <= combatArmedUntilMs)
+				|| (config.useScoreboardDetection && scoreboardSignal == ScoreboardSignal.IN_MATCH);
 
 		// Pre-game countdown guard: keep gate in LOBBY until match actually starts!
 		boolean isCountdown = lower.contains("starting in")
@@ -160,7 +183,7 @@ public final class MatchGate {
 				|| lower.contains("prepare to fight")
 				|| lower.contains("get ready")
 				|| lower.contains("cages open in")
-				|| clean.matches("[1-5](!|\\.)?");
+				|| COUNTDOWN_NUM_PATTERN.matcher(clean).matches();
 		if (isCountdown) {
 			lastCountdownMs = nowMs;
 			if (!logInMatch && nowMs > combatArmedUntilMs) {
@@ -178,30 +201,33 @@ public final class MatchGate {
 			lastCountdownMs = -1L;
 			lastTrigger = "Started (go!)";
 			pushRecentLine(clean);
-			return prev ? Transition.NONE : Transition.ENTERED_MATCH;
+			return wasInMatch ? Transition.NONE : Transition.ENTERED_MATCH;
 		}
 
 		for (String p : config.endPhrases) {
-			if (!p.isBlank() && lower.contains(p.toLowerCase(Locale.ROOT))) {
+			if (p != null && !p.isBlank() && lower.contains(p.toLowerCase(Locale.ROOT))) {
 				if (lower.contains("victory") || lower.contains("you won")) matchOutcome = "win";
 				else if (lower.contains("defeat") || lower.contains("you died") || lower.contains("you lost") || lower.contains("eliminated")) matchOutcome = "loss";
 				logInMatch = false;
 				combatArmedUntilMs = -1L;
 				activeFightUntilMs = -1L;
+				scoreboardSignal = ScoreboardSignal.UNKNOWN;
+				opponentName = null;
+				kitName = null;
 				lastCountdownMs = -1L;
 				lastTrigger = "Ended (" + p + ")";
 				pushRecentLine(clean);
-				return prev ? Transition.LEFT_MATCH : Transition.NONE;
+				return wasInMatch ? Transition.LEFT_MATCH : Transition.NONE;
 			}
 		}
 		for (String p : config.startPhrases) {
-			if (!p.isBlank() && lower.contains(p.toLowerCase(Locale.ROOT))) {
+			if (p != null && !p.isBlank() && lower.contains(p.toLowerCase(Locale.ROOT))) {
 				logInMatch = true;
 				matchOutcome = null;
 				lastCountdownMs = -1L;
 				lastTrigger = "Started (" + p + ")";
 				pushRecentLine(clean);
-				return prev ? Transition.NONE : Transition.ENTERED_MATCH;
+				return wasInMatch ? Transition.NONE : Transition.ENTERED_MATCH;
 			}
 		}
 		if (!isOverlay || metaExtracted) {
@@ -232,7 +258,7 @@ public final class MatchGate {
 		this.scoreboardLines = Collections.unmodifiableList(cleaned);
 
 		for (String line : cleaned) {
-			boolean isLobbyFightingCount = line.toLowerCase(Locale.ROOT).matches(".*fighting:\\s*\\d+.*");
+			boolean isLobbyFightingCount = LOBBY_FIGHTING_PATTERN.matcher(line.toLowerCase(Locale.ROOT)).matches();
 			String opp = isLobbyFightingCount
 					? extractField(line, "opponent:", "vs ")
 					: extractField(line, "opponent:", "fighting:", "vs ");
@@ -254,7 +280,7 @@ public final class MatchGate {
 			nextSignal = ScoreboardSignal.UNKNOWN;
 		} else {
 			boolean hasQueueOrWait = text.contains("queue") || text.contains("waiting");
-			boolean hasLobbyFightingCount = text.matches("(?s).*fighting:\\s*\\d+.*");
+			boolean hasLobbyFightingCount = LOBBY_FIGHTING_PATTERN.matcher(text).matches();
 			boolean hasStrongDuel = containsAny(text, STRONG_DUEL_CUES) || (text.contains("fighting") && !hasLobbyFightingCount);
 			boolean hasStrongLobby = containsAny(text, STRONG_LOBBY_CUES) || hasLobbyFightingCount;
 			boolean hasOtherMatch = containsAny(text, OTHER_MATCH_CUES);
@@ -280,6 +306,8 @@ public final class MatchGate {
 			logInMatch = false;
 			combatArmedUntilMs = -1L;
 			activeFightUntilMs = -1L;
+			opponentName = null;
+			kitName = null;
 			stagedSwings.clear();
 			lastTrigger = "Scoreboard: Lobby";
 			return wasInMatch ? Transition.LEFT_MATCH : Transition.NONE;
@@ -359,6 +387,8 @@ public final class MatchGate {
 		combatArmedUntilMs = -1L;
 		activeFightUntilMs = -1L;
 		logInMatch = false;
+		opponentName = null;
+		kitName = null;
 		lastCountdownMs = -1L;
 		stagedSwings.clear();
 		scoreboardSignal = ScoreboardSignal.UNKNOWN;
@@ -376,7 +406,8 @@ public final class MatchGate {
 			int idx = lower.indexOf(p);
 			if (idx >= 0) {
 				String val = clean.substring(idx + p.length()).trim();
-				String first = val.split("[|•,]")[0].trim().replaceAll("[!.]+$", "");
+				String first = FIELD_SPLIT_PATTERN.split(val)[0].trim();
+				first = TRAILING_PUNCT_PATTERN.matcher(first).replaceAll("");
 				if (!first.isEmpty() && first.length() <= 28) return first;
 			}
 		}
@@ -386,12 +417,14 @@ public final class MatchGate {
 	public void onServerChange() {
 		logInMatch = false;
 		combatArmedUntilMs = -1L;
+		activeFightUntilMs = -1L;
 		opponentName = null;
 		kitName = null;
 		matchOutcome = null;
 		scoreboardSignal = ScoreboardSignal.UNKNOWN;
 		scoreboardTitle = "";
 		scoreboardLines = List.of();
+		recentServerLines.clear();
 		lastOverlayLine = "";
 		lastCountdownMs = -1L;
 		stagedSwings.clear();
@@ -454,6 +487,34 @@ public final class MatchGate {
 				yield "Lobby (paused)";
 			}
 		};
+	}
+
+	/** Fair-play HUD status check: strictly based on recent combat events, ZERO entity proximity scan! */
+	public boolean isActivelyTrading(AimConfig config, long nowMs) {
+		if (Boolean.TRUE.equals(manualOverride)
+				|| config.matchGateMode == MatchGateMode.ALWAYS_IN_WORLD
+				|| !config.ignoreApproachSwings) {
+			return true;
+		}
+		return nowMs <= activeFightUntilMs;
+	}
+
+	/** Fair-play state reason without live through-wall distance scanning. */
+	public String stateReasonFairPlay(boolean inWorld, boolean inSpectatorOrCreative, AimConfig config, long nowMs) {
+		String base = stateReason(inWorld, inSpectatorOrCreative, config, nowMs);
+		if (effectiveState(inWorld, inSpectatorOrCreative, config, nowMs) == MatchState.IN_MATCH
+				&& manualOverride == null
+				&& config.matchGateMode != MatchGateMode.ALWAYS_IN_WORLD
+				&& config.ignoreApproachSwings) {
+			if (nowMs <= activeFightUntilMs) {
+				return "Fighting";
+			}
+			if (lastCountdownMs > 0 && (nowMs - lastCountdownMs) <= 5500L) {
+				return "Countdown (paused)";
+			}
+			return "Armed (waiting for trade)";
+		}
+		return base;
 	}
 
 	public boolean isActivelyFighting(float nearestOppDistBlocks, float maxReachBlocks, AimConfig config, long nowMs) {

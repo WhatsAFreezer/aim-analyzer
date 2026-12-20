@@ -107,8 +107,8 @@ class AimCoreTest {
 		// Spectator auto-pauses
 		assertEquals(MatchState.LOBBY, gate.effectiveState(true, true, cfg, 6100L));
 
-		// Opponent line extracts name & starts log match; Victory ends it with win outcome.
-		assertEquals(MatchGate.Transition.ENTERED_MATCH, gate.onServerMessage("§aOpponent: §fSteve", cfg, 7000L));
+		// Opponent line extracts name without duplicating ENTERED_MATCH while already combat-armed; Victory ends it with win outcome.
+		assertEquals(MatchGate.Transition.NONE, gate.onServerMessage("§aOpponent: §fSteve", cfg, 7000L));
 		assertEquals("Steve", gate.getOpponentName());
 		assertEquals(MatchGate.Transition.LEFT_MATCH, gate.onServerMessage("§aVictory!", cfg, 20000L));
 		assertEquals("win", gate.getMatchOutcome());
@@ -537,6 +537,7 @@ class AimCoreTest {
 	) {
 		SessionRecord r = new SessionRecord();
 		r.id = id;
+		r.startedAtIso = java.time.Instant.now().toString();
 		r.mcSensPct = sensPct;
 		r.mcFov = fov;
 		r.swings = new ArrayList<>();
@@ -917,5 +918,170 @@ class AimCoreTest {
 		assertTrue(cdGate.isActivelyFighting(25.0f, 3.0f, alwaysCfg, 33_000L));
 		cdGate.setManualOverride(null);
 		assertEquals(1, cdGate.filterSwing(f8Air, false, false, false, true, 25.0f, 3.0f, true, alwaysCfg, 33_000L).size());
+	}
+
+	@Test
+	void pureGeometryWrapDeltaAsymmetricBoundsShieldAndStrafe() {
+		// 1. wrapDeltaDeg across ±180° North seam and unbounded yaws
+		assertEquals(2.0f, AimMath.wrapDeltaDeg(179.0f, -179.0f), 0.01f);
+		assertEquals(-2.0f, AimMath.wrapDeltaDeg(-179.0f, 179.0f), 0.01f);
+		assertEquals(10.0f, AimMath.wrapDeltaDeg(720.0f, 370.0f), 0.01f);
+
+		// 2. closestVerticalY handles normal players and tiny AABBs (<0.24b height)
+		assertEquals(1.62, AimGeometry.closestVerticalY(1.62, 0.0, 1.80), 0.001);
+		assertEquals(0.10, AimGeometry.closestVerticalY(1.62, 0.0, 0.20), 0.001);
+
+		// 3. Asymmetric angular bounds: aiming 10° ABOVE head triggers VERTICAL_DRIFT, not OUT_OF_REACH!
+		float[] bounds = AimGeometry.asymmetricAngularBounds(
+				0.0, 1.62, 0.0,
+				-0.30, 0.0, 2.20,
+				0.30, 1.80, 2.80
+		);
+		float upper = bounds[1];
+		float lower = bounds[2];
+		assertTrue(upper < 6.0f, "Expected tight headroom above eye level, got " + upper);
+		assertTrue(lower > 25.0f, "Expected generous lower bound down to feet, got " + lower);
+		assertEquals(upper, AimGeometry.signedPitchBound(-10.0f, upper, lower), 0.01f);
+		assertEquals(lower, AimGeometry.signedPitchBound(10.0f, upper, lower), 0.01f);
+
+		long t0 = 1_000_000_000L;
+		AimMath.TrajectoryAnalysis overHead = AimMath.analyzeTrajectory(
+				List.of(new AngleSample(t0 - 20_000_000L, 0.0f, -1.0f)),
+				t0, 100.0f, Verdict.MISS, null,
+				true, 0.0f, bounds[0], -10.0f, AimGeometry.signedPitchBound(-10.0f, upper, lower)
+		);
+		assertEquals(MissReason.VERTICAL_DRIFT, overHead.missReason);
+
+		// 4. Shield facing uses horizontal head yaw (works even when looking straight down at +90° pitch!)
+		assertTrue(AimGeometry.isFacingAttackerHorizontal(0.0f, 0.0, 0.0, 0.0, 3.0));
+		assertFalse(AimGeometry.isFacingAttackerHorizontal(0.0f, 0.0, 0.0, 0.0, -3.0));
+
+		// 5. Lateral strafe right is positive, left is negative (yaw 0 = +Z, right = -X)
+		assertTrue(AimGeometry.lateralStrafe(0.0f, -0.2, 0.0) > 0.1);
+		assertTrue(AimGeometry.lateralStrafe(0.0f, 0.2, 0.0) < -0.1);
+	}
+
+	@Test
+	void multiRateTrajectoryPostHitPotFlickAndScoreFloor() {
+		long t0 = 1_000_000_000L;
+
+		// 1. Low FPS (40 FPS = 25ms frames): peakVel must NOT collapse to 0.0!
+		List<AngleSample> lowFps = List.of(
+				new AngleSample(t0 - 100_000_000L, 2.0f, 0.0f),
+				new AngleSample(t0 - 75_000_000L, 3.0f, 0.0f),
+				new AngleSample(t0 - 50_000_000L, 4.0f, 0.0f),
+				new AngleSample(t0 - 25_000_000L, 2.0f, 0.0f)
+		);
+		AimMath.TrajectoryAnalysis taLow = AimMath.analyzeTrajectory(lowFps, t0, 100f, Verdict.HIT, null);
+		assertTrue(taLow.peakVelDegPerSec >= 100.0f, "Expected peakVel > 100 deg/s at 40 FPS, got " + taLow.peakVelDegPerSec);
+
+		// 2. 1000Hz smooth Tracker at 100% sens (dpc=0.15° ticks 1-3ms apart, ~50 deg/s): must keep high preClickLockMs!
+		List<AngleSample> tracker1k = new ArrayList<>();
+		for (int t = -240; t <= 0; t += 3) {
+			tracker1k.add(new AngleSample(t0 + t * 1_000_000L, 0.15f, 0.0f));
+		}
+		AimMath.TrajectoryAnalysis taTrack = AimMath.analyzeTrajectory(tracker1k, t0, 100f, Verdict.HIT, null);
+		assertTrue(taTrack.preClickLockMs >= 150.0f, "Expected 1000Hz tracker lock >= 150ms, got " + taTrack.preClickLockMs);
+
+		// 3. Clean post-hit pot flick / 180° turn MUST NOT be penalized as overshoot!
+		List<AngleSample> potFlick = List.of(
+				new AngleSample(t0 - 90_000_000L, 5.0f, 0.0f),
+				new AngleSample(t0 - 40_000_000L, 5.0f, 0.0f),
+				new AngleSample(t0 + 25_000_000L, -18.0f, 25.0f),
+				new AngleSample(t0 + 60_000_000L, -12.0f, 20.0f)
+		);
+		AimMath.TrajectoryAnalysis taPot = AimMath.analyzeTrajectory(potFlick, t0, 100f, Verdict.HIT, null);
+		assertEquals(0.0f, taPot.overshootRatio, 0.001f);
+		assertNull(taPot.recoveryMs);
+
+		// 4. Early-pullback overshoot on MISS keeps flickSignYaw from preYaw250 instead of flipping on preYaw100!
+		List<AngleSample> earlyPull = List.of(
+				new AngleSample(t0 - 200_000_000L, 8.0f, 0.0f),
+				new AngleSample(t0 - 150_000_000L, 7.0f, 0.0f),
+				new AngleSample(t0 - 60_000_000L, -3.0f, 0.0f),
+				new AngleSample(t0 + 40_000_000L, -4.0f, 0.0f)
+		);
+		AimMath.TrajectoryAnalysis taEarly = AimMath.analyzeTrajectory(earlyPull, t0, 100f, Verdict.MISS, null);
+		assertTrue(taEarly.overshootRatio > 0.25f, "Expected early pullback overshoot > 0.25, got " + taEarly.overshootRatio);
+		assertEquals(MissReason.OVERFLICK, taEarly.missReason);
+
+		// 5. Spam clicking (<150ms) gives 0% rhythm, 25% accuracy cannot score Grade B, and hasTarget=false misses penalize precision!
+		List<SwingRecord> spam = new ArrayList<>();
+		for (int i = 0; i < 8; i++) {
+			SwingRecord s = new SwingRecord();
+			s.id = "sp" + i;
+			s.timestampMs = 1000L + i * 100L;
+			s.verdict = (i < 2) ? Verdict.HIT : Verdict.MISS;
+			s.hasTarget = false;
+			s.cooldownPct = 95f;
+			s.smoothness = 94f;
+			spam.add(s);
+		}
+		SessionSummary spSum = AimMath.computeSummary(spam, 0.5, 800, 625f);
+		assertEquals(0.0f, spSum.rhythmConsistencyPct, 0.01f);
+		assertTrue(spSum.radar[1] < 80.0f, "Expected hasTarget=false whiffs to penalize precision, got " + spSum.radar[1]);
+		assertNotEquals("B", spSum.aimGrade);
+		assertTrue(spSum.aimScore < 63.0f, "Expected 25% accuracy below Grade B (<63), got " + spSum.aimScore);
+
+		// 6. Single-swing high-sens session must stay Balanced (minimum 6 swings for sensitivityScore)
+		SwingRecord one = new SwingRecord();
+		one.id = "one";
+		one.verdict = Verdict.MISS;
+		one.smoothness = 40f;
+		one.hasTarget = true;
+		one.deltaYawDeg = 8.0f;
+		SessionSummary oneSum = AimMath.computeSummary(List.of(one), 0.9, 1600, 625f);
+		assertEquals(0.0f, oneSum.sensitivityScore, 0.01f);
+		assertEquals("Balanced", oneSum.sensitivityVerdict);
+	}
+
+	@Test
+	void securitySpoofChatScoreboardExitSanitizeAndAxeShieldBreak() {
+		AimConfig cfg = new AimConfig();
+		MatchGate gate = new MatchGate();
+
+		// 1. Unicode badge chat spoof must NOT end an active match!
+		gate.onScoreboardLines("Duels", List.of("Opponent: Alex", "Kit: Sword", "Time Left: 4:59"), cfg, 1_000L);
+		assertEquals(MatchState.IN_MATCH, gate.effectiveState(true, false, cfg, 1_000L));
+		assertEquals(MatchGate.Transition.NONE, gate.onServerMessage("★ TrollPlayer: victory!", cfg, 1_500L));
+		assertEquals(MatchState.IN_MATCH, gate.effectiveState(true, false, cfg, 1_500L));
+
+		// 2. Real system end phrase on scoreboard-entered match MUST return LEFT_MATCH and clear stale meta!
+		assertEquals(MatchGate.Transition.LEFT_MATCH, gate.onServerMessage("§aVictory!", cfg, 2_000L));
+		assertEquals(MatchState.LOBBY, gate.effectiveState(true, false, cfg, 2_000L));
+		assertNull(gate.getOpponentName());
+		assertNull(gate.getKitName());
+		assertEquals(ScoreboardSignal.UNKNOWN, gate.getScoreboardSignal());
+
+		// 3. onServerChange clears recentServerLines & activeFightUntilMs
+		gate.onServerMessage("Welcome to PvP Server", cfg, 2_500L);
+		assertFalse(gate.getRecentServerLines().isEmpty());
+		gate.onServerChange();
+		assertTrue(gate.getRecentServerLines().isEmpty());
+		assertFalse(gate.isActivelyTrading(cfg, 2_600L));
+
+		// 4. SessionRecord.sanitize() defeats path-traversal IDs and null summary/swings!
+		SessionRecord bad = new SessionRecord();
+		bad.id = "../../evil";
+		bad.startedAtIso = null;
+		bad.swings = null;
+		bad.summary = null;
+		bad.sanitize();
+		assertTrue(SessionRecord.UUID_PATTERN.matcher(bad.id).matches(), "Expected sanitized UUID, got " + bad.id);
+		assertNotNull(bad.swings);
+		assertNotNull(bad.summary);
+		assertNotNull(bad.startedAtIso);
+
+		// 5. Opening Axe shield-break arms active fight even when target took 0 damage (hurtConfirmed passed as true by controller)
+		MatchGate sbGate = new MatchGate();
+		SwingRecord axeStun = new SwingRecord();
+		axeStun.timestampMs = 10_000L;
+		axeStun.verdict = Verdict.HIT;
+		axeStun.shieldBreak = true;
+		assertEquals(1, sbGate.filterSwing(axeStun, false, true, false, true, 2.4f, 3.0f, false, cfg, 10_000L).size());
+		assertTrue(sbGate.isActivelyTrading(cfg, 10_500L));
+		assertEquals("Fighting", sbGate.stateReasonFairPlay(true, false, cfg, 10_500L));
+		// No through-wall distance needed; after 3.5s hold it transitions cleanly back to Armed!
+		assertFalse(sbGate.isActivelyTrading(cfg, 14_000L));
 	}
 }

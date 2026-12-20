@@ -21,6 +21,31 @@ public final class AimMath {
 		return round1((counts360 / Math.max(100, mouseDpi)) * 2.54f);
 	}
 
+	/**
+	 * Steps Minecraft sensitivity percentage (5..200%) by a proportional physical speed factor
+	 * using exact cube-root inversion of Java Edition's sensitivity curve: dpc = 1.2 * (0.6*s + 0.2)^3.
+	 */
+	public static int stepMcSensByPhysicalFactor(int mcSensPct, float speedFactor) {
+		double s = Math.max(0.0, Math.min(1.0, mcSensPct / 200.0));
+		double f = s * 0.6 + 0.2;
+		double targetF = f * Math.cbrt(Math.max(0.2, speedFactor));
+		double targetS = (targetF - 0.2) / 0.6;
+		int pct = Math.max(5, Math.min(200, (int) Math.round(targetS * 200.0)));
+		if (pct == mcSensPct) {
+			pct = Math.max(5, Math.min(200, mcSensPct + (speedFactor >= 1.0f ? 2 : -2)));
+		}
+		return pct;
+	}
+
+	/** Geometric midpoint between two MC sensitivity percentages in cubic physical speed space. */
+	public static int physicalMidpointMcSensPct(int aPct, int bPct) {
+		double fa = Math.max(0.0, Math.min(1.0, aPct / 200.0)) * 0.6 + 0.2;
+		double fb = Math.max(0.0, Math.min(1.0, bPct / 200.0)) * 0.6 + 0.2;
+		double fm = Math.cbrt(Math.sqrt((fa * fa * fa) * (fb * fb * fb)));
+		double s = (fm - 0.2) / 0.6;
+		return Math.max(5, Math.min(200, (int) Math.round(s * 200.0)));
+	}
+
 	/** Shortest signed angular difference from `fromDeg` to `toDeg` in [-180, 180]. */
 	public static float wrapDeltaDeg(float fromDeg, float toDeg) {
 		float d = (toDeg - fromDeg) % 360.0f;
@@ -125,7 +150,7 @@ public final class AimMath {
 			float step = (float) Math.hypot(dyaw, dpitch);
 
 			if (dt >= -150.0f && dt <= 30.0f) {
-				// Fixed-interval trailing velocity window: exclude sample i's pre-interval step so sparse samples aren't double-counted.
+				// Fixed-interval trailing velocity window; falls back to single interval for <50 FPS frames.
 				float winDist = 0.0f;
 				float winDt = 0.0f;
 				for (int j = i + 1; j < samples.size(); j++) {
@@ -136,6 +161,13 @@ public final class AimMath {
 				}
 				if (winDt >= 8.0f) {
 					peakVel = Math.max(peakVel, winDist / (winDt / 1000.0f));
+				} else if (i + 1 < samples.size()) {
+					float ndt = (samples.get(i + 1).timeNs - clickNs) / 1_000_000.0f;
+					float singleDt = ndt - dt;
+					if (singleDt > 0.0f && singleDt <= 80.0f) {
+						float singleDist = (float) Math.hypot(samples.get(i + 1).dYawDeg, samples.get(i + 1).dPitchDeg);
+						peakVel = Math.max(peakVel, singleDist / (singleDt / 1000.0f));
+					}
 				}
 			}
 
@@ -167,7 +199,7 @@ public final class AimMath {
 						oppRun = 0.0f;
 					} else if (sign == prevSign) {
 						runSameDir += Math.abs(dyaw);
-						oppRun = 0.0f;
+						oppRun = Math.max(0.0f, oppRun - Math.abs(dyaw));
 					} else {
 						// Accumulate opposing motion so 500-1000Hz smooth reversals count as flips without jitter noise.
 						oppRun += Math.abs(dyaw);
@@ -197,7 +229,8 @@ public final class AimMath {
 		float flickDist = (float) Math.hypot(preYaw120, prePitch120);
 		float flickDegPerSec = flickDist / 0.12f;
 
-		// Pre-click lock duration: continuous calm span (<= 95 deg/s) immediately before click in [-250ms, 0ms].
+		// Pre-click lock duration: sliding 20ms velocity window (<= 95 deg/s) so 1000Hz 1-count quantization
+		// doesn't shatter Tracker lock times, while also checking sample 0's step magnitude.
 		float preClickLockMs = 0.0f;
 		List<Integer> preIdx = new ArrayList<>();
 		for (int i = 0; i < samples.size(); i++) {
@@ -209,16 +242,30 @@ public final class AimMath {
 		} else {
 			boolean allCalm = true;
 			float lockStartDt = dts[preIdx.getLast()];
-			for (int k = preIdx.size() - 1; k >= 1; k--) {
-				AngleSample cur = samples.get(preIdx.get(k));
-				float dtCur = dts[preIdx.get(k)];
-				float dtPrv = dts[preIdx.get(k - 1)];
-				float stepDtMs = Math.max(1.0f, dtCur - dtPrv);
+			for (int k = preIdx.size() - 1; k >= 0; k--) {
+				int idxCur = preIdx.get(k);
+				AngleSample cur = samples.get(idxCur);
+				float dtCur = dts[idxCur];
 				float stepDeg = (float) Math.hypot(cur.dYawDeg, cur.dPitchDeg);
-				float instVel = stepDeg / (stepDtMs / 1000.0f);
-				// Require BOTH low velocity AND small step size so a quiet pause + sudden snap isn't labeled "Tracker"!
-				if (instVel <= 95.0f && stepDeg <= 2.2f) {
-					lockStartDt = dtPrv;
+				if (stepDeg > 2.2f) {
+					allCalm = false;
+					break;
+				}
+				// Aggregate path inside trailing 20ms window ending at dtCur
+				float winDist = stepDeg;
+				float winStartDt = dtCur;
+				for (int m = k - 1; m >= 0; m--) {
+					int idxM = preIdx.get(m);
+					float dtM = dts[idxM];
+					if (dtCur - dtM > 20.0f) break;
+					AngleSample sm = samples.get(idxM);
+					winDist += (float) Math.hypot(sm.dYawDeg, sm.dPitchDeg);
+					winStartDt = dtM;
+				}
+				float winSpanMs = Math.max(15.0f, dtCur - winStartDt);
+				float winVel = winDist / (winSpanMs / 1000.0f);
+				if (winVel <= 95.0f) {
+					lockStartDt = k > 0 ? dts[preIdx.get(k - 1)] : dtCur;
 				} else {
 					allCalm = false;
 					break;
@@ -231,15 +278,15 @@ public final class AimMath {
 			}
 		}
 
-		// Use the full pre-click ballistic flick window (preYaw250 / preYaw120) for over/underflick checks:
-		// high-sens players often finish their main flick early ([-250..-120ms]) and are already pulling
-		// back by [-120..0ms], which flips short-window sign checks from OVERFLICK into fake UNDERFLICK!
+		// Use the full pre-click ballistic flick window (preYaw250 / preYaw120) directly without overriding
+		// by short-window preYaw100, so early-pullback high-sens overshoots keep the right sign.
 		float flickSignYaw = (Math.abs(preYaw250) >= 2.5f && Math.abs(preYaw250) >= Math.abs(preYaw120) * 1.15f)
 				? preYaw250
 				: (Math.abs(preYaw120) >= 2.0f ? preYaw120 : (Math.abs(preYaw100) >= 1.2f ? preYaw100 : preYaw60));
 		float overshootRatio = 0, reversalDeg = 0, underflickDeg = 0;
-		float refFlickYaw = Math.abs(preYaw100) >= 2.2f ? preYaw100 : flickSignYaw;
-		if (Math.abs(refFlickYaw) >= 2.2f && (flickDegPerSec >= 35.0f || Math.abs(preYaw250) >= 4.0f)) {
+		float refFlickYaw = flickSignYaw;
+		// Only score overshoot/recovery on misses so clean post-hit pot flicks & 180° turns aren't penalized!
+		if (verdict == Verdict.MISS && Math.abs(refFlickYaw) >= 2.2f && (flickDegPerSec >= 35.0f || Math.abs(preYaw250) >= 4.0f)) {
 			boolean opposite = (refFlickYaw > 0 && postYaw120 < 0) || (refFlickYaw < 0 && postYaw120 > 0);
 			if (opposite) {
 				reversalDeg = Math.abs(postYaw120);
@@ -247,21 +294,23 @@ public final class AimMath {
 			} else {
 				underflickDeg = Math.abs(postYaw120);
 			}
-		} else {
-			underflickDeg = Math.abs(postYaw120);
 		}
 
 		Float recoveryMs = null;
 		if (reversalDeg >= 1.2f) {
-			float bestMag = 0;
+			float bestVel = 0;
 			for (int i = 0; i < samples.size(); i++) {
 				float dt = dts[i];
 				if (dt >= 10.0f && dt <= 150.0f) {
 					float dy = samples.get(i).dYawDeg;
 					boolean rev = (refFlickYaw > 0 && dy < 0) || (refFlickYaw < 0 && dy > 0);
-					if (rev && Math.abs(dy) > bestMag) {
-						bestMag = Math.abs(dy);
-						recoveryMs = round1(dt);
+					if (rev) {
+						float stepDtMs = i > 0 ? Math.max(1.0f, dt - dts[i - 1]) : 8.0f;
+						float revVel = Math.abs(dy) / stepDtMs;
+						if (revVel > bestVel) {
+							bestVel = revVel;
+							recoveryMs = round1(dt);
+						}
 					}
 				}
 			}
@@ -297,8 +346,10 @@ public final class AimMath {
 						&& Math.abs(deltaPitchDeg) > targetHalfHeightDeg * 0.85f
 						&& (yawNormErr <= 1.15f || pitchNormErr >= yawNormErr);
 
-				// 2. Sample-rate-invariant death-grip click shake spike (sudden impulse right at click!)
-				boolean isClickShake = clickShake >= 16.0f && clickVelDegPerSec >= Math.max(150.0f, baseVelDegPerSec * 1.85f);
+				// 2. Sample-rate-invariant death-grip click shake spike (ignore clean straight late micro-flicks!)
+				boolean isClickShake = clickShake >= 16.0f
+						&& clickVelDegPerSec >= Math.max(150.0f, baseVelDegPerSec * 1.85f)
+						&& (efficiency < 0.94f || dirFlips >= 1 || clickShake >= 24.0f);
 
 				if (verticalMiss) {
 					finalReason = MissReason.VERTICAL_DRIFT;
@@ -608,6 +659,8 @@ public final class AimMath {
 			float rs = 0;
 			for (float v : rScores) rs += v;
 			sum.rhythmConsistencyPct = round1(rs / rScores.size());
+		} else if (total >= 2) {
+			sum.rhythmConsistencyPct = 0.0f;
 		}
 
 		// Warmup / fatigue drift
@@ -631,30 +684,30 @@ public final class AimMath {
 			sum.dominantBias = "Need more left/right swings";
 		}
 
-		// Empirical sensitivity advisor using live Minecraft sens % + physical cm/360° guardrails
+		// Normalized sensitivity advisor gated on minimum sample size (>=6 swings) + cubic physical steps
 		int over = sum.missCounts.getOrDefault(MissReason.OVERFLICK, 0);
 		int under = sum.missCounts.getOrDefault(MissReason.UNDERFLICK, 0);
 		int shakeMiss = sum.missCounts.getOrDefault(MissReason.CLICK_SHAKE, 0);
 		float avgShake = sumShake / total;
-		// Only let overshootRatio push sens higher strongly when actual OVERFLICK misses happened
-		// (prevents strafe-tracking reversals on high-accuracy players from triggering false "Too high").
-		float overPush = over > under
-				? (over > 0 ? Math.max(0.0f, sum.avgOvershootPct - 24.0f) * 0.9f : 0.0f)
-				: 0.0f;
-		float shakePush = shakeMiss >= 2 ? Math.max(0.0f, avgShake - 18.0f) * 0.65f : 0.0f;
-		float jitterPush = (sum.cmPer360 < 11.0f && sum.avgSmoothness < 76.0f)
-				? (76.0f - sum.avgSmoothness) * 1.1f
-				: 0.0f;
-		float ultraFastPush = (sum.cmPer360 < 6.5f && sum.avgErrorDeg > 4.0f && sum.hitRatePct < 75.0f)
-				? 26.0f
-				: 0.0f;
-		float ultraSlowPush = (sum.cmPer360 > 32.0f && under > over && sum.hitRatePct < 55.0f)
-				? -18.0f
-				: 0.0f;
-		// Normalized sensitivity advisor (prevents long 150-swing matches from false-triggering on tiny count diffs!)
-		float normDiv = Math.max(12.0f, total);
-		float missDiff = ((over - under) / normDiv) * 320.0f;
-		float rawSens = missDiff + overPush + shakePush + jitterPush + ultraFastPush + ultraSlowPush;
+		float rawSens = 0.0f;
+		if (total >= 6) {
+			float overPush = over > under
+					? Math.max(0.0f, sum.avgOvershootPct - 24.0f) * 0.9f
+					: 0.0f;
+			float shakePush = shakeMiss >= 2 ? Math.max(0.0f, avgShake - 18.0f) * 0.65f : 0.0f;
+			float jitterPush = (sum.cmPer360 < 11.0f && sum.avgSmoothness < 76.0f)
+					? (76.0f - sum.avgSmoothness) * 1.1f
+					: 0.0f;
+			float ultraFastPush = (sum.cmPer360 < 6.5f && sum.avgErrorDeg > 4.0f && sum.hitRatePct < 75.0f)
+					? 26.0f
+					: 0.0f;
+			float ultraSlowPush = (sum.cmPer360 > 32.0f && under > over && sum.hitRatePct < 55.0f)
+					? -18.0f
+					: 0.0f;
+			float normDiv = Math.max(12.0f, total);
+			float missDiff = ((over - under) / normDiv) * 320.0f;
+			rawSens = missDiff + overPush + shakePush + jitterPush + ultraFastPush + ultraSlowPush;
+		}
 
 		// Hard guardrail: NEVER recommend raising sens when already fast, shaky (at medium/fast sens), or lacking real underflicks.
 		boolean tooShakyToRaise = sum.cmPer360 < 18.0f && sum.avgSmoothness < 72.0f;
@@ -664,8 +717,8 @@ public final class AimMath {
 		sum.sensitivityScore = round1(Math.max(-100.0f, Math.min(100.0f, rawSens)));
 		if (sum.sensitivityScore >= 28.0f) {
 			float drop = Math.max(4, Math.min(15, Math.round(sum.sensitivityScore / 10.0f)));
-			int target = Math.max(5, Math.min(200, Math.round(mcSensPct * (1.0f - drop / 100.0f))));
-			if (target == mcSensPct) {
+			int target = stepMcSensByPhysicalFactor(mcSensPct, 1.0f - drop / 100.0f);
+			if (target >= mcSensPct) {
 				sum.suggestedMcSensPct = null;
 				sum.sensitivityVerdict = "Too high";
 				sum.sensitivityRecommendation = "Already at minimum " + mcSensPct + "% sens — lower mouse DPI to cut overflicking.";
@@ -676,8 +729,8 @@ public final class AimMath {
 			}
 		} else if (sum.sensitivityScore <= -28.0f) {
 			float boost = Math.max(4, Math.min(15, Math.round(-sum.sensitivityScore / 10.0f)));
-			int target = Math.max(5, Math.min(200, Math.round(mcSensPct * (1.0f + boost / 100.0f))));
-			if (target == mcSensPct) {
+			int target = stepMcSensByPhysicalFactor(mcSensPct, 1.0f + boost / 100.0f);
+			if (target <= mcSensPct) {
 				sum.suggestedMcSensPct = null;
 				sum.sensitivityVerdict = "Too low";
 				sum.sensitivityRecommendation = "Already at maximum " + mcSensPct + "% sens — raise mouse DPI to finish flicks faster.";
@@ -691,8 +744,10 @@ public final class AimMath {
 			sum.sensitivityRecommendation = "Keep " + mcSensPct + "% sens and focus on timing and strafes.";
 		}
 
-		// 6-Axis Radar & Grade (includes avgErrorDeg and rewards W-tapping/tech on grounded Sword kits!)
-		float precision = Math.max(10.0f, Math.min(100.0f, 100.0f - sum.avgErrorDeg * 3.5f - sum.avgOvershootPct * 1.1f - avgShake * 0.75f));
+		// 6-Axis Radar & Grade (penalizes hasTarget=false misses and applies smooth accuracy floor below 50%)
+		float precision = (errCount == 0 && sum.misses > 0)
+				? Math.max(10.0f, Math.min(100.0f, 100.0f - (sum.misses / (float) total) * 65.0f - avgShake * 0.75f))
+				: Math.max(10.0f, Math.min(100.0f, 100.0f - sum.avgErrorDeg * 3.5f - sum.avgOvershootPct * 1.1f - avgShake * 0.75f));
 		int timedMiss = sum.missCounts.getOrDefault(MissReason.EARLY_COOLDOWN, 0)
 				+ sum.missCounts.getOrDefault(MissReason.IFRAME_WASTE, 0);
 		float timing = Math.max(10.0f, Math.min(100.0f, (1.0f - timedMiss / (float) total) * 100.0f));
@@ -712,9 +767,9 @@ public final class AimMath {
 				+ 0.16f * sum.radar[3]
 				+ 0.12f * sum.radar[5]
 				+ 0.08f * sum.radar[4];
-		// Scale down severely low accuracy so 0% hit rate never scores Grade C!
-		if (sum.hitRatePct < 25.0f) {
-			rawScore *= (0.35f + 0.65f * (sum.hitRatePct / 25.0f));
+		// Smooth accuracy floor below 50% so 25% accuracy cannot score Grade B and 0% stays Grade D.
+		if (sum.hitRatePct < 50.0f) {
+			rawScore *= (0.32f + 0.68f * (sum.hitRatePct / 50.0f));
 		}
 		sum.aimScore = round1(Math.max(0.0f, Math.min(100.0f, rawScore)));
 
@@ -747,7 +802,7 @@ public final class AimMath {
 			case EARLY_COOLDOWN -> "Early-cooldown swings: wait until the crosshair bar fills above 90%.";
 			case IFRAME_WASTE -> "i-Frame waste: pace swings after a hit instead of clicking during hurt time.";
 			case SHIELD_BLOCKED -> "Shield blocks: switch to an axe or bait drops before committing a sword hit.";
-			case VERTICAL_DRIFT -> "Vertical drift: lock crosshair at opponent chest height while A/D strafing.";
+			case VERTICAL_DRIFT -> "Vertical drift: lock crosshair at opponent eye level while A/D strafing.";
 			case CLICK_SHAKE -> "Click shake: lighten grip tension and tap LMB softly on target.";
 			case TARGET_STRAFE -> "Clean misses from opponent strafing: mirror their A/D movement tighter.";
 		};

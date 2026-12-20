@@ -12,7 +12,7 @@ import java.util.List;
  * Compatible with off-thread polling mods like Ixeris, Zoomify, Freelook, and BehindYouV3.
  */
 public final class RotationBuffer {
-	private static final int MAX_SAMPLES = 2048;
+	private static final int MAX_SAMPLES = 8192;
 	private static final Deque<AngleSample> SAMPLES = new ArrayDeque<>(MAX_SAMPLES);
 
 	private RotationBuffer() {}

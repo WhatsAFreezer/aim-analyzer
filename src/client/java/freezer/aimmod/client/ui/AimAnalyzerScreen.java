@@ -8,6 +8,7 @@ import freezer.aimmod.core.AimModels.*;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
@@ -46,6 +47,8 @@ public class AimAnalyzerScreen extends Screen {
 		SwingFilter(String label) { this.label = label; }
 	}
 
+	private static final ItemStack HEADER_SWORD = new ItemStack(Items.NETHERITE_SWORD);
+
 	private Tab activeTab = Tab.OVERVIEW;
 	private SwingFilter swingFilter = SwingFilter.ALL;
 	private int selectedSwingIdx = 0;
@@ -60,9 +63,18 @@ public class AimAnalyzerScreen extends Screen {
 	private int habitCardX, habitCardW, habitCardH;
 	private long animStartMs = -1L;
 	private long copiedUntilMs = -1L;
+	private String confirmDeleteSessionId;
 	private AimCoach.NextAction liveNextAction;
 	private AimCalibration.CalibrationReport liveCalReport;
 	private Button overviewActionBtn;
+
+	// Derived view-model cache (recomputed only when AimSessionController.dataVersion changes!)
+	private long cachedDataVersion = -1L;
+	private String cachedSessionId;
+	private AimCoach.TrendReport cachedTrend = new AimCoach.TrendReport();
+	private List<SwingRecord> cachedFilteredSwings = List.of();
+	private SwingFilter cachedFilter;
+	private List<SessionRecord> cachedSessions = List.of();
 
 	// Sessions Manager inline view
 	private boolean sessionsViewOpen;
@@ -84,7 +96,6 @@ public class AimAnalyzerScreen extends Screen {
 	private int listX, listY, listW, listH;
 	private int pathX, pathY, pathW, pathH;
 	private boolean showSessionSwitcher;
-	private final List<Button> tabButtons = new ArrayList<>();
 
 	public AimAnalyzerScreen() {
 		this(Tab.OVERVIEW);
@@ -104,32 +115,33 @@ public class AimAnalyzerScreen extends Screen {
 	@Override
 	protected void init() {
 		clearWidgets();
-		tabButtons.clear();
 
 		pw = Math.min(this.width - 24, 560);
 		ph = Math.min(this.height - 20, 326);
 		px = (this.width - pw) / 2;
 		py = (this.height - ph) / 2;
 
-		// Top bar: 5 compact tabs + right actions
+		// Top bar: responsive compact tabs so header never collides at 720p Scale 3 (pw=402) or 1080p Scale 4 (pw=456)!
 		filterBox = null;
 		renameBox = null;
-		int tx = px + 70;
-		int[] tabWidths = { 52, 38, 44, 42, 48 };
+		boolean compactHeader = pw < 445;
+		int tx = px + (compactHeader ? 26 : 62);
+		int[] tabWidths = compactHeader ? new int[] { 44, 34, 38, 36, 42 } : new int[] { 50, 38, 42, 40, 46 };
 		Tab[] allTabs = Tab.values();
 		for (int i = 0; i < allTabs.length; i++) {
 			Tab t = allTabs[i];
 			int bw = tabWidths[i];
-			Button b = Button.builder(Component.literal(t.label), btn -> {
+			String lbl = compactHeader && t == Tab.OVERVIEW ? "Home" : (compactHeader && t == Tab.SETTINGS ? "Opts" : t.label);
+			Button b = Button.builder(Component.literal(lbl), btn -> {
 				activeTab = t;
 				sessionsViewOpen = false;
 				calibrationViewOpen = false;
+				confirmDeleteSessionId = null;
 				if (t != Tab.SETTINGS) advancedSettingsOpen = false;
 				animStartMs = -1L;
 				rebuildWidgets();
 			}).bounds(tx, py + 6, bw, 18).build();
 			b.active = (sessionsViewOpen || calibrationViewOpen || t != activeTab);
-			tabButtons.add(b);
 			addRenderableWidget(b);
 			tx += bw + 2;
 		}
@@ -151,7 +163,7 @@ public class AimAnalyzerScreen extends Screen {
 					animStartMs = -1L;
 					rebuildWidgets();
 				}
-			}).bounds(px + pw - 178, py + 6, 16, 18).build();
+			}).bounds(px + pw - 178, py + 6, 16, 18).tooltip(Tooltip.create(Component.literal("Newer session"))).build();
 			prevBtn.active = curIdx > 0;
 			addRenderableWidget(prevBtn);
 
@@ -159,9 +171,11 @@ public class AimAnalyzerScreen extends Screen {
 					Component.literal(sessionsViewOpen ? "§b" + countLabel : countLabel),
 					btn -> {
 						sessionsViewOpen = !sessionsViewOpen;
+						confirmDeleteSessionId = null;
 						rebuildWidgets();
 					}
-			).bounds(px + pw - 160, py + 6, 40, 18).build());
+			).bounds(px + pw - 160, py + 6, 40, 18)
+					.tooltip(Tooltip.create(Component.literal("Sessions Manager (rename, filter, delete)"))).build());
 
 			Button nextBtn = Button.builder(Component.literal(">"), btn -> {
 				int idx = ctrl.getSessions().indexOf(ctrl.getCurrentSession());
@@ -184,9 +198,11 @@ public class AimAnalyzerScreen extends Screen {
 					Component.literal(sessionsViewOpen ? "§b" + countLabel : countLabel),
 					btn -> {
 						sessionsViewOpen = !sessionsViewOpen;
+						confirmDeleteSessionId = null;
 						rebuildWidgets();
 					}
-			).bounds(px + pw - 134, py + 6, 36, 18).build());
+			).bounds(px + pw - 134, py + 6, 36, 18)
+					.tooltip(Tooltip.create(Component.literal("Sessions Manager (rename, filter, delete)"))).build());
 		}
 
 		// Demo + New
@@ -221,6 +237,7 @@ public class AimAnalyzerScreen extends Screen {
 			buildCoachWidgets();
 		} else if (activeTab == Tab.SWINGS) {
 			int fx = px + 10;
+			int fw = pw < 445 ? 28 : 34;
 			for (SwingFilter f : SwingFilter.values()) {
 				SwingFilter cap = f;
 				Button fb = Button.builder(Component.literal(f.label), btn -> {
@@ -228,25 +245,30 @@ public class AimAnalyzerScreen extends Screen {
 					swingScroll = 0;
 					selectedSwingIdx = 0;
 					rebuildWidgets();
-				}).bounds(fx, py + 32, 34, 16).build();
+				}).bounds(fx, py + 32, fw, 16).build();
 				fb.active = (f != swingFilter);
 				addRenderableWidget(fb);
-				fx += 36;
+				fx += fw + 2;
 			}
 			listX = px + 10;
 			listY = py + 52;
-			listW = Math.max(108, Math.min(148, pw / 3 - 8));
+			listW = Math.max(104, Math.min(148, pw / 3 - 8));
 			listH = ph - 62;
 			int remW = pw - listW - 38;
 			pathX = listX + listW + 10;
 			pathY = py + 52;
-			pathW = Math.max(120, Math.min(216, (remW * 58) / 100));
+			pathW = Math.max(118, Math.min(216, (remW * 58) / 100));
 			pathH = ph - 62;
 
-			// Slow-mo replay button
-			addRenderableWidget(Button.builder(Component.literal("Play 0.25x"), btn -> {
+			// Slow-mo replay button (shifted safely right of filter buttons on narrow windows!)
+			int playX = Math.max(pathX, fx + 4);
+			Button playBtn = Button.builder(Component.literal("Play 0.25x"), btn -> {
 				animStartMs = System.currentTimeMillis();
-			}).bounds(pathX, py + 32, 66, 16).build());
+			}).bounds(playX, py + 32, 66, 16).build();
+			List<SwingRecord> curList = getCachedFilteredSwings(AimSessionController.get().getCurrentSession());
+			SwingRecord sel = (!curList.isEmpty() && selectedSwingIdx < curList.size()) ? curList.get(selectedSwingIdx) : null;
+			playBtn.active = (sel != null && sel.trajectory != null && !sel.trajectory.isEmpty());
+			addRenderableWidget(playBtn);
 		} else if (activeTab == Tab.SETTINGS) {
 			buildSettingsWidgets();
 		}
@@ -331,6 +353,10 @@ public class AimAnalyzerScreen extends Screen {
 		}
 	}
 
+	private int coachLeftW() {
+		return Math.max(180, (pw - 28) * 51 / 100);
+	}
+
 	private void buildCoachWidgets() {
 		if (calibrationViewOpen) {
 			buildCalibrationWidgets();
@@ -338,23 +364,26 @@ public class AimAnalyzerScreen extends Screen {
 		}
 		AimSessionController ctrl = AimSessionController.get();
 		AimConfig cfg = ctrl.getConfig();
-		int rx = px + 284;
-		int rw = pw - 294;
+		int lw = coachLeftW();
+		int rx = px + 10 + lw + 8;
+		int rw = pw - 20 - lw - 8;
 
-		// Drill controls row inside Active Drill box (y = py + 36, h = 104)
-		int by = py + 116;
-		int cyW = Math.max(76, (rw - 16) * 40 / 100);
-		int rstW = Math.max(42, (rw - 16) * 22 / 100);
-		int hudW = Math.max(56, rw - 24 - cyW - rstW);
-		addRenderableWidget(Button.builder(Component.literal("Cycle Drill"), btn -> {
+		// Drill controls row inside Active Drill box (strictly fits inside rw - 16 at all GUI scales!)
+		int innerW = Math.max(120, rw - 16);
+		int cyW = Math.max(52, (innerW - 8) * 40 / 100);
+		int rstW = Math.max(34, (innerW - 8) * 24 / 100);
+		int hudW = Math.max(34, innerW - 8 - cyW - rstW);
+		int drillH = Math.min(102, Math.max(76, (ph - 46) * 38 / 100));
+		int by = py + 36 + drillH - 22;
+		addRenderableWidget(Button.builder(Component.literal(cyW < 64 ? "Drill" : "Cycle Drill"), btn -> {
 			ctrl.cycleActiveDrill();
 			rebuildWidgets();
 		}).bounds(rx + 8, by, cyW, 16).build());
-		addRenderableWidget(Button.builder(Component.literal("Reset"), btn -> {
+		addRenderableWidget(Button.builder(Component.literal(rstW < 40 ? "Rst" : "Reset"), btn -> {
 			ctrl.resetDrillProgress();
 		}).bounds(rx + 12 + cyW, by, rstW, 16).build());
 		addRenderableWidget(Button.builder(
-				Component.literal("HUD: " + (cfg.showDrillOnHud ? "§aON" : "§7OFF")),
+				Component.literal((hudW < 52 ? "H:" : "HUD: ") + (cfg.showDrillOnHud ? "§aON" : "§7OFF")),
 				btn -> {
 					cfg.showDrillOnHud = !cfg.showDrillOnHud;
 					ctrl.saveConfig();
@@ -362,37 +391,37 @@ public class AimAnalyzerScreen extends Screen {
 				}
 		).bounds(rx + 16 + cyW + rstW, by, hudW, 16).build());
 
-		// Calibration Lab launch button inside Style & Efficiency box
+		// Bottom buttons anchored to panel bottom (never clip off-screen at 1080p Scale 4!)
+		int labY = py + ph - 52;
+		int botY = py + ph - 32;
 		addRenderableWidget(Button.builder(
-				Component.literal("Calibration Lab (Auto-Tune) →"),
+				Component.literal(rw < 180 ? "Calibration Lab →" : "Calibration Lab (Auto-Tune) →"),
 				btn -> {
 					calibrationViewOpen = true;
 					rebuildWidgets();
 				}
-		).bounds(rx + 8, py + 260, rw - 16, 18).build());
+		).bounds(rx + 8, labY, rw - 16, 17).build());
 
-		// Copy Discord + Debrief toggle row inside Style & Efficiency box (y = py + 146, h = 168)
-		int sy = py + 284;
 		int halfW = (rw - 22) / 2;
 		boolean copied = System.currentTimeMillis() < copiedUntilMs;
 		addRenderableWidget(Button.builder(
-				Component.literal(copied ? "§aCopied!" : "Copy Discord"),
+				Component.literal(copied ? "§aCopied!" : (halfW < 76 ? "Discord" : "Copy Discord")),
 				btn -> {
 					if (ctrl.copyDiscordSummaryToClipboard(this.minecraft, ctrl.getCurrentSession())) {
 						copiedUntilMs = System.currentTimeMillis() + 2000L;
 						rebuildWidgets();
 					}
 				}
-		).bounds(rx + 8, sy, halfW, 18).build());
+		).bounds(rx + 8, botY, halfW, 17).build());
 
 		addRenderableWidget(Button.builder(
-				Component.literal("Debrief: " + (cfg.postMatchDebrief ? "§aON" : "§7OFF")),
+				Component.literal((halfW < 76 ? "Deb: " : "Debrief: ") + (cfg.postMatchDebrief ? "§aON" : "§7OFF")),
 				btn -> {
 					cfg.postMatchDebrief = !cfg.postMatchDebrief;
 					ctrl.saveConfig();
 					rebuildWidgets();
 				}
-		).bounds(rx + 14 + halfW, sy, halfW, 18).build());
+		).bounds(rx + 14 + halfW, botY, halfW, 17).build());
 	}
 
 	private void buildCalibrationWidgets() {
@@ -402,7 +431,7 @@ public class AimAnalyzerScreen extends Screen {
 		AimCalibration.CalibrationReport report = AimCalibration.analyze(snap, ctrl.getConfig().mouseDpi, ctrl.getCurrentSession(), ctrl.getSessions());
 		liveCalReport = report;
 
-		// Top bar: <- Coach + Revert Backup
+		// Top bar: <- Coach + Fix Visuals + Revert Backup
 		addRenderableWidget(Button.builder(Component.literal("← Coach"), btn -> {
 			calibrationViewOpen = false;
 			rebuildWidgets();
@@ -410,7 +439,6 @@ public class AimAnalyzerScreen extends Screen {
 
 		Button revertBtn = Button.builder(Component.literal("Revert Backup"), btn -> {
 			if (ctrl.revertSettingsBackup(this.minecraft)) {
-				playClickSound();
 				rebuildWidgets();
 			}
 		}).bounds(px + pw - 96, py + 34, 86, 16).build();
@@ -423,68 +451,78 @@ public class AimAnalyzerScreen extends Screen {
 		}
 		if (fixableSafe >= 2) {
 			int fixCount = fixableSafe;
-			addRenderableWidget(Button.builder(Component.literal("§aFix All (" + fixCount + ")"), btn -> {
+			addRenderableWidget(Button.builder(Component.literal("§aFix Visuals (" + fixCount + ")"), btn -> {
 				AimCalibration.CalibrationReport active = liveCalReport != null ? liveCalReport : report;
 				if (ctrl.applyAllSafePvpFixes(this.minecraft, active) > 0) {
-					playClickSound();
 					rebuildWidgets();
 				}
-			}).bounds(px + pw - 170, py + 34, 70, 16).build());
+			}).bounds(px + pw - 184, py + 34, 84, 16)
+					.tooltip(Tooltip.create(Component.literal("Applies recommended View Bobbing, Damage Tilt, and Dynamic FOV fixes"))).build());
 		}
 
-		// Left-top box: Guided Apply + Auto-Step PSA Run controls
+		// Responsive proportional columns
 		int lx = px + 10;
-		int lw = 266;
+		int lw = coachLeftW();
+		int rx = lx + lw + 8;
+		int rw = pw - 20 - lw - 8;
+
 		String applyLabel = report.guidedSuggestedSensPct != null
-				? ("Apply " + report.guidedSuggestedSensPct + "% Sens (Guided)")
-				: "Sens Balanced / Need More Data";
+				? ("Apply " + report.guidedSuggestedSensPct + "% Sens")
+				: (cfg.calibration.pendingStepSensPct != null
+					? ("Apply Step: " + cfg.calibration.pendingStepSensPct + "%")
+					: "Sens Balanced / Need Data");
 		Button applyGuidedBtn = Button.builder(Component.literal(applyLabel), btn -> {
-			if (report.guidedSuggestedSensPct != null
-					&& ctrl.applySensitivityPct(this.minecraft, report.guidedSuggestedSensPct)) {
-				playClickSound();
+			Integer target = cfg.calibration.pendingStepSensPct != null
+					? cfg.calibration.pendingStepSensPct
+					: (liveCalReport != null ? liveCalReport.guidedSuggestedSensPct : report.guidedSuggestedSensPct);
+			if (target != null && ctrl.applySensitivityPct(this.minecraft, target)) {
+				cfg.calibration.pendingStepSensPct = null;
+				ctrl.saveConfig();
 				rebuildWidgets();
 			}
-		}).bounds(lx + 8, py + 94, lw - 16, 16).build();
-		applyGuidedBtn.active = report.guidedSuggestedSensPct != null;
+		}).bounds(lx + 8, py + 92, lw - 16, 16).build();
+		applyGuidedBtn.active = (report.guidedSuggestedSensPct != null || cfg.calibration.pendingStepSensPct != null);
 		addRenderableWidget(applyGuidedBtn);
 
 		boolean running = cfg.calibration.runActive;
+		int runW = Math.max(76, (lw - 20) * 55 / 100);
+		int stepW = Math.max(54, lw - 20 - runW);
 		addRenderableWidget(Button.builder(
-				Component.literal(running ? "§cStop Run" : "Start Auto-Step"),
+				Component.literal(running ? "§cStop Test" : "Start Sens Test"),
 				btn -> {
 					if (cfg.calibration.runActive) {
 						ctrl.stopCalibrationRun();
 					} else {
 						ctrl.startCalibrationRun(this.minecraft);
 					}
-					playClickSound();
 					rebuildWidgets();
 				}
-		).bounds(lx + 8, py + 154, 136, 16).build());
+		).bounds(lx + 8, py + 150, runW, 16).build());
 
 		addRenderableWidget(Button.builder(
-				Component.literal("Step: " + cfg.calibration.matchesPerStep + (cfg.calibration.matchesPerStep == 1 ? " match" : " matches")),
+				Component.literal("Step: " + cfg.calibration.matchesPerStep + "m"),
 				btn -> {
 					ctrl.cycleCalibrationMatchesPerStep();
 					rebuildWidgets();
 				}
-		).bounds(lx + 148, py + 154, lw - 156, 16).build());
+		).bounds(lx + 12 + runW, py + 150, stepW, 16)
+				.tooltip(Tooltip.create(Component.literal("Matches to play per sensitivity step"))).build());
 
-		// Right column: 4 PvP Settings Audit cards with 1-click Apply
-		int rx = px + 284;
-		int rw = pw - 294;
-		for (int i = 0; i < Math.min(4, report.audits.size()); i++) {
+		// Right column: PvP Settings Audit cards sized dynamically to fit panel height!
+		int auditAreaH = ph - 82;
+		int cardStep = Math.max(38, Math.min(54, auditAreaH / 4));
+		int maxVisible = Math.max(1, Math.min(4, auditAreaH / cardStep));
+		for (int i = 0; i < Math.min(maxVisible, report.audits.size()); i++) {
 			AimCalibration.SettingAudit aud = report.audits.get(i);
-			int cy = py + 74 + i * 54;
+			int cy = py + 74 + i * cardStep;
 			if (!"OK".equals(aud.status)) {
 				String key = aud.key;
 				addRenderableWidget(Button.builder(Component.literal("Apply"), btn -> {
 					AimCalibration.CalibrationReport active = liveCalReport != null ? liveCalReport : report;
 					if (ctrl.applySettingFix(this.minecraft, key, active)) {
-						playClickSound();
 						rebuildWidgets();
 					}
-				}).bounds(rx + rw - 52, cy + 6, 44, 16).build());
+				}).bounds(rx + rw - 48, cy + 5, 40, 15).build());
 			}
 		}
 	}
@@ -536,11 +574,17 @@ public class AimAnalyzerScreen extends Screen {
 			}
 		}).bounds(dx + 8, py + 170, bw, 18).build());
 
-		addRenderableWidget(Button.builder(Component.literal("§cDelete"), btn -> {
+		boolean confirmingDel = cur != null && cur.id != null && cur.id.equals(confirmDeleteSessionId);
+		addRenderableWidget(Button.builder(Component.literal(confirmingDel ? "§cConfirm?" : "§cDelete"), btn -> {
 			if (cur != null) {
-				ctrl.deleteSession(cur);
-				selectedSwingIdx = 0;
-				swingScroll = 0;
+				if (confirmingDel) {
+					confirmDeleteSessionId = null;
+					ctrl.deleteSession(cur);
+					selectedSwingIdx = 0;
+					swingScroll = 0;
+				} else {
+					confirmDeleteSessionId = cur.id;
+				}
 				rebuildWidgets();
 			}
 		}).bounds(dx + 12 + bw, py + 170, bw, 18).build());
@@ -697,7 +741,7 @@ public class AimAnalyzerScreen extends Screen {
 			ctrl.saveConfig();
 		}).bounds(lx + 142, py + 216, 22, 16).build());
 
-		// Approach-swing filter & Match override F8 toggle
+		// Approach-swing filter & Match override F8 toggle (shows live F8 state!)
 		addRenderableWidget(Button.builder(
 				Component.literal("Approach: " + (cfg.ignoreApproachSwings ? "§aSkip" : "§7Keep")),
 				btn -> {
@@ -705,14 +749,19 @@ public class AimAnalyzerScreen extends Screen {
 					ctrl.saveConfig();
 					rebuildWidgets();
 				}
-		).bounds(lx, py + 236, 80, 16).build());
-		addRenderableWidget(Button.builder(Component.literal("Cycle F8"), btn -> {
-			ctrl.getMatchGate().toggleF8Override();
-		}).bounds(lx + 84, py + 236, 80, 16).build());
+		).bounds(lx, py + 236, 80, 16)
+				.tooltip(Tooltip.create(Component.literal("Ignore pre-swings while approaching, holding utility items, or in countdown"))).build());
+		addRenderableWidget(Button.builder(Component.literal(f8ButtonLabel(ctrl)), btn -> {
+			ctrl.toggleF8Override();
+			btn.setMessage(Component.literal(f8ButtonLabel(ctrl)));
+		}).bounds(lx + 84, py + 236, 80, 16)
+				.tooltip(Tooltip.create(Component.literal("Override match auto-detection (F8): Auto / Force ON / Paused"))).build());
 
-		// Live-indexed +S / +E buttons so incoming server chat never desyncs button targets!
+		// Only create +S / +E buttons for chat rows that actually exist (no floating dead buttons!)
+		List<String> lines = ctrl.getMatchGate().getRecentServerLines();
+		int maxRows = Math.min(5, lines.size());
 		int ry = py + 52;
-		for (int i = 0; i < 5; i++) {
+		for (int i = 0; i < maxRows; i++) {
 			final int rowIdx = i;
 			int rowY = ry + i * 22;
 			addRenderableWidget(Button.builder(Component.literal("+S"), btn -> {
@@ -723,7 +772,8 @@ public class AimAnalyzerScreen extends Screen {
 					if (!cfg.startPhrases.contains(lower)) cfg.startPhrases.add(lower);
 					ctrl.saveConfig();
 				}
-			}).bounds(px + pw - 58, rowY, 22, 16).build());
+			}).bounds(px + pw - 58, rowY, 22, 16)
+					.tooltip(Tooltip.create(Component.literal("Mark line as match START phrase"))).build());
 			addRenderableWidget(Button.builder(Component.literal("+E"), btn -> {
 				List<String> curLines = ctrl.getMatchGate().getRecentServerLines();
 				int idx = curLines.size() - 1 - rowIdx;
@@ -732,7 +782,8 @@ public class AimAnalyzerScreen extends Screen {
 					if (!cfg.endPhrases.contains(lower)) cfg.endPhrases.add(lower);
 					ctrl.saveConfig();
 				}
-			}).bounds(px + pw - 33, rowY, 22, 16).build());
+			}).bounds(px + pw - 33, rowY, 22, 16)
+					.tooltip(Tooltip.create(Component.literal("Mark line as match END phrase"))).build());
 		}
 	}
 
@@ -814,29 +865,60 @@ public class AimAnalyzerScreen extends Screen {
 			addRenderableWidget(db);
 		}
 
-		addRenderableWidget(Button.builder(Component.literal("Cycle F8"), btn -> {
-			ctrl.getMatchGate().toggleF8Override();
-		}).bounds(lx, py + 210, 121, 18).build());
+		addRenderableWidget(Button.builder(Component.literal(f8ButtonLabel(ctrl)), btn -> {
+			ctrl.toggleF8Override();
+			btn.setMessage(Component.literal(f8ButtonLabel(ctrl)));
+		}).bounds(lx, py + 210, 121, 18)
+				.tooltip(Tooltip.create(Component.literal("Override match auto-detection (F8): Auto / Force ON / Paused"))).build());
 
 		addRenderableWidget(Button.builder(Component.literal("Advanced ▸"), btn -> {
 			advancedSettingsOpen = true;
 			rebuildWidgets();
 		}).bounds(lx + 127, py + 210, 121, 18).build());
 
-		// Right column: Calibration Lab shortcut inside Live Auto Status Card
+		// Right column: Calibration Lab shortcut anchored inside Live Auto Status Card (never clips off-screen!)
 		int rx = px + 272;
 		int rw = pw - 284;
-		addRenderableWidget(Button.builder(Component.literal("Open Calibration Lab →"), btn -> {
+		int labBtnY = Math.min(py + 286, py + ph - 32);
+		addRenderableWidget(Button.builder(Component.literal(rw < 180 ? "Calibration Lab →" : "Open Calibration Lab →"), btn -> {
 			activeTab = Tab.COACH;
 			calibrationViewOpen = true;
 			rebuildWidgets();
-		}).bounds(rx + 8, py + 286, rw - 16, 18).build());
+		}).bounds(rx + 8, labBtnY, Math.max(80, rw - 16), 18).build());
 	}
 
-	private List<SwingRecord> filteredSwings(SessionRecord rec) {
-		if (rec == null) return List.of();
+	private static String f8ButtonLabel(AimSessionController ctrl) {
+		Boolean ov = ctrl.getMatchGate().getManualOverride();
+		if (ov == null) return "F8: Auto";
+		return ov ? "F8: §aON" : "F8: §cPause";
+	}
+
+	private void ensureViewCache(AimSessionController ctrl, SessionRecord rec) {
+		long ver = ctrl.getDataVersion();
+		String recId = rec != null ? rec.id : null;
+		if (ver == cachedDataVersion && java.util.Objects.equals(recId, cachedSessionId)) {
+			return;
+		}
+		cachedDataVersion = ver;
+		cachedSessionId = recId;
+		cachedSessions = ctrl.getSessions();
+		AimCalibration.SettingsSnapshot snap = ctrl.captureSettingsSnapshot(this.minecraft);
+		liveCalReport = AimCalibration.analyze(snap, ctrl.getConfig().mouseDpi, rec, cachedSessions);
+		cachedHabits = AimCoach.diagnose(rec);
+		cachedTrend = AimCoach.computeTrend(rec, cachedSessions);
+		liveNextAction = AimCoach.computeNextAction(rec, cachedSessions, snap, liveCalReport, ctrl.getConfig().activeDrill);
+		cachedFilter = null;
+	}
+
+	private List<SwingRecord> getCachedFilteredSwings(SessionRecord rec) {
+		if (rec == null || rec.swings == null) return List.of();
+		ensureViewCache(AimSessionController.get(), rec);
+		if (cachedFilter == swingFilter && cachedFilteredSwings != null) {
+			return cachedFilteredSwings;
+		}
 		List<SwingRecord> out = new ArrayList<>();
 		for (SwingRecord s : rec.swings) {
+			if (s == null || s.verdict == null) continue;
 			if (swingFilter == SwingFilter.ALL
 					|| (swingFilter == SwingFilter.MISS && s.verdict == Verdict.MISS)
 					|| (swingFilter == SwingFilter.HIT && s.verdict == Verdict.HIT)
@@ -844,7 +926,13 @@ public class AimAnalyzerScreen extends Screen {
 				out.add(s);
 			}
 		}
+		cachedFilter = swingFilter;
+		cachedFilteredSwings = out;
 		return out;
+	}
+
+	private List<SwingRecord> filteredSwings(SessionRecord rec) {
+		return getCachedFilteredSwings(rec);
 	}
 
 	@Override
@@ -852,12 +940,16 @@ public class AimAnalyzerScreen extends Screen {
 		g.fill(0, 0, this.width, this.height, 0x7A000000);
 		MinecraftDraw.drawPanel(g, px, py, pw, ph);
 
-		// Header divider + sword icon + title
+		// Header divider + cached sword icon + title
 		MinecraftDraw.drawHLine(g, px + 1, px + pw - 2, py + 28, MinecraftDraw.BORDER_LIGHT);
-		g.item(new ItemStack(Items.NETHERITE_SWORD), px + 8, py + 7);
-		g.text(this.font, "AimMod", px + 26, py + 11, MinecraftDraw.TEXT_MAIN, true);
+		g.item(HEADER_SWORD, px + 8, py + 7);
+		if (pw >= 445) {
+			g.text(this.font, "Aim", px + 26, py + 11, MinecraftDraw.TEXT_MAIN, true);
+		}
 
-		SessionRecord rec = AimSessionController.get().getCurrentSession();
+		AimSessionController ctrl = AimSessionController.get();
+		SessionRecord rec = ctrl.getCurrentSession();
+		ensureViewCache(ctrl, rec);
 		if (sessionsViewOpen) {
 			renderSessionsView(g, rec, mouseX, mouseY);
 		} else {
@@ -877,35 +969,33 @@ public class AimAnalyzerScreen extends Screen {
 		hoveredMissReason = null;
 		hoveredTimelineIdx = -1;
 		hoveredOverviewFooter = false;
-		AimSessionController ctrl = AimSessionController.get();
-		AimCalibration.SettingsSnapshot snap = ctrl.captureSettingsSnapshot(this.minecraft);
-		AimCalibration.CalibrationReport cal = AimCalibration.analyze(snap, ctrl.getConfig().mouseDpi, rec, ctrl.getSessions());
-		AimCoach.NextAction na = AimCoach.computeNextAction(rec, ctrl.getSessions(), snap, cal, ctrl.getConfig().activeDrill);
-		liveCalReport = cal;
-		liveNextAction = na;
-		if (overviewActionBtn != null) {
+		AimCalibration.CalibrationReport cal = liveCalReport;
+		AimCoach.NextAction na = liveNextAction;
+		if (overviewActionBtn != null && na != null) {
 			overviewActionBtn.setMessage(Component.literal(na.buttonLabel));
 		}
 
 		// Top full-width "WHAT TO DO NEXT" action banner
 		int bx = px + 10, bTop = py + 34, bW = pw - 20, bH = 34;
 		MinecraftDraw.drawInnerBox(g, bx, bTop, bW, bH);
-		int bCol = switch (na.type) {
-			case APPLY_SENS, FIX_BOB_VIEW, FIX_DAMAGE_TILT, FIX_FOV_EFFECT -> MinecraftDraw.COL_CRIT;
-			case ACTIVATE_DRILL, INSPECT_MISSES -> MinecraftDraw.COL_AQUA;
-			default -> MinecraftDraw.COL_HIT;
-		};
-		g.fill(bx, bTop, bx + 3, bTop + bH, bCol);
-		g.text(this.font, na.badge, bx + 9, bTop + 6, bCol, true);
-		int badgeEnd = bx + 9 + this.font.width(na.badge) + 8;
-		int maxHeadChars = Math.max(16, (bW - 118 - (badgeEnd - bx)) / 6);
-		g.text(this.font, trim(na.headline, maxHeadChars), badgeEnd, bTop + 6, MinecraftDraw.TEXT_MAIN, true);
-		int maxWhyChars = Math.max(24, (bW - 122) / 5);
-		g.text(this.font, trim(na.why, maxWhyChars), bx + 9, bTop + 19, MinecraftDraw.TEXT_MUTED, false);
+		if (na != null) {
+			int bCol = switch (na.type) {
+				case APPLY_SENS, FIX_BOB_VIEW, FIX_DAMAGE_TILT, FIX_FOV_EFFECT -> MinecraftDraw.COL_CRIT;
+				case ACTIVATE_DRILL, INSPECT_MISSES -> MinecraftDraw.COL_AQUA;
+				default -> MinecraftDraw.COL_HIT;
+			};
+			g.fill(bx, bTop, bx + 3, bTop + bH, bCol);
+			g.text(this.font, na.badge, bx + 9, bTop + 6, bCol, true);
+			int badgeEnd = bx + 9 + this.font.width(na.badge) + 8;
+			int headMaxPx = Math.max(40, (bx + bW - 114) - badgeEnd);
+			g.text(this.font, trimPx(na.headline, headMaxPx), badgeEnd, bTop + 6, MinecraftDraw.TEXT_MAIN, true);
+			int whyMaxPx = Math.max(60, bW - 124);
+			g.text(this.font, trimPx(na.why, whyMaxPx), bx + 9, bTop + 19, MinecraftDraw.TEXT_MUTED, false);
+		}
 
 		if (rec == null || rec.summary == null) return;
 		SessionSummary sum = rec.summary;
-		AimCoach.TrendReport trend = AimCoach.computeTrend(rec, ctrl.getSessions());
+		AimCoach.TrendReport trend = cachedTrend;
 
 		// Hero Grade Plate
 		MinecraftDraw.drawInnerBox(g, px + 10, py + 74, 174, 66);
@@ -1017,15 +1107,13 @@ public class AimAnalyzerScreen extends Screen {
 			return;
 		}
 		AimSessionController ctrl = AimSessionController.get();
-		AimConfig cfg = ctrl.getConfig();
 		hoveredHabitIdx = -1;
-		AimCoach.TrendReport trend = AimCoach.computeTrend(rec, ctrl.getSessions());
-		cachedHabits = AimCoach.diagnose(rec);
+		AimCoach.TrendReport trend = cachedTrend;
 
 		int lx = px + 10;
-		int lw = 266;
-		int rx = px + 284;
-		int rw = pw - 294;
+		int lw = coachLeftW();
+		int rx = lx + lw + 8;
+		int rw = pw - 20 - lw - 8;
 
 		// Left top: Cross-match Trends box
 		MinecraftDraw.drawInnerBox(g, lx, py + 36, lw, 74);
@@ -1034,31 +1122,37 @@ public class AimAnalyzerScreen extends Screen {
 			String pb = "NEW PB!";
 			g.text(this.font, pb, lx + lw - 8 - this.font.width(pb), py + 43, MinecraftDraw.COL_CRIT, true);
 		} else {
-			g.text(this.font, trim(trend.baselineLabel, 24), lx + lw - 8 - this.font.width(trim(trend.baselineLabel, 24)), py + 43, MinecraftDraw.TEXT_MUTED, false);
+			String bl = trimPx(trend.baselineLabel, Math.max(40, lw - 102));
+			g.text(this.font, bl, lx + lw - 8 - this.font.width(bl), py + 43, MinecraftDraw.TEXT_MUTED, false);
 		}
 
 		if (trend.comparedSessions == 0) {
-			g.text(this.font, "Play 2+ matches to unlock deltas.", lx + 8, py + 68, MinecraftDraw.TEXT_MUTED, false);
-			g.text(this.font, "Tip: Click Demo to add sample duels.", lx + 8, py + 82, MinecraftDraw.COL_AQUA, false);
+			g.text(this.font, trimPx("Play 2+ matches to unlock deltas.", lw - 16), lx + 8, py + 68, MinecraftDraw.TEXT_MUTED, false);
+			g.text(this.font, trimPx("Tip: Click Demo for sample duels.", lw - 16), lx + 8, py + 82, MinecraftDraw.COL_AQUA, false);
 		} else {
 			int cw = (lw - 20) / 2;
 			drawDeltaLine(g, lx + 8, py + 60, cw, "Score", trend.deltaAimScore, true, "");
 			drawDeltaLine(g, lx + 12 + cw, py + 60, cw, "Hit %", trend.deltaHitRatePct, true, "%");
 			drawDeltaLine(g, lx + 8, py + 76, cw, "Error", trend.deltaAvgErrorDeg, false, "°");
 			drawDeltaLine(g, lx + 12 + cw, py + 76, cw, "Smooth", trend.deltaSmoothness, true, "");
-			g.text(this.font, String.format("Personal best: %.1f / 100", trend.personalBestScore),
+			g.text(this.font, String.format(Locale.ROOT, "Personal best: %.1f / 100", trend.personalBestScore),
 					lx + 8, py + 94, MinecraftDraw.TEXT_MUTED, false);
 		}
 
-		// Left bottom: Clickable Root-Cause Habit Diagnoses
-		MinecraftDraw.drawInnerBox(g, lx, py + 116, lw, ph - 128);
-		g.text(this.font, "Habit diagnosis", lx + 8, py + 122, MinecraftDraw.TEXT_MAIN, true);
+		// Left bottom: Clickable Root-Cause Habit Diagnoses (clipped cleanly inside box!)
+		int hBoxY = py + 116;
+		int hBoxH = ph - 128;
+		MinecraftDraw.drawInnerBox(g, lx, hBoxY, lw, hBoxH);
+		g.text(this.font, "Habit diagnosis", lx + 8, hBoxY + 6, MinecraftDraw.TEXT_MAIN, true);
 		habitCardX = lx + 6;
 		habitCardW = lw - 12;
-		habitCardH = 41;
-		for (int i = 0; i < Math.min(4, cachedHabits.size()); i++) {
+		habitCardH = 40;
+		int availH = hBoxH - 22;
+		int maxHabits = Math.max(0, Math.min(4, Math.min(cachedHabits.size(), availH / 43)));
+		for (int i = 0; i < 4; i++) habitCardY[i] = -9999;
+		for (int i = 0; i < maxHabits; i++) {
 			AimCoach.HabitDiagnosis h = cachedHabits.get(i);
-			int cy = py + 134 + i * 44;
+			int cy = hBoxY + 18 + i * 43;
 			habitCardY[i] = cy;
 			boolean clickable = h.focusReason != null;
 			boolean hover = clickable && mouseX >= habitCardX && mouseX <= habitCardX + habitCardW
@@ -1067,10 +1161,12 @@ public class AimAnalyzerScreen extends Screen {
 			int sevCol = "HIGH".equals(h.severity) ? MinecraftDraw.COL_MISS
 					: ("MED".equals(h.severity) ? MinecraftDraw.COL_CRIT : MinecraftDraw.COL_HIT);
 			g.fill(habitCardX, cy, habitCardX + 3, cy + habitCardH, sevCol);
-			g.text(this.font, trim(h.title, 28), habitCardX + 8, cy + 4, MinecraftDraw.TEXT_MAIN, true);
+			String title = (clickable ? "→ " : "") + h.title;
+			int titleMaxPx = Math.max(40, habitCardW - 42);
+			g.text(this.font, trimPx(title, titleMaxPx), habitCardX + 8, cy + 4, MinecraftDraw.TEXT_MAIN, true);
 			g.text(this.font, h.severity, habitCardX + habitCardW - 6 - this.font.width(h.severity), cy + 4, sevCol, true);
-			g.text(this.font, trim(h.evidence, 40), habitCardX + 8, cy + 16, MinecraftDraw.COL_AQUA, false);
-			g.text(this.font, trim(h.action, 40), habitCardX + 8, cy + 28, MinecraftDraw.TEXT_MUTED, false);
+			g.text(this.font, trimPx(h.evidence, habitCardW - 14), habitCardX + 8, cy + 16, MinecraftDraw.COL_AQUA, false);
+			g.text(this.font, trimPx(h.action, habitCardW - 14), habitCardX + 8, cy + 28, MinecraftDraw.TEXT_MUTED, false);
 			if (hover) {
 				hoveredHabitIdx = i;
 				g.setComponentTooltipForNextFrame(this.font, List.of(
@@ -1082,58 +1178,74 @@ public class AimAnalyzerScreen extends Screen {
 
 		// Right top: Active Coach Drill Tracker
 		AimCoach.DrillProgress dp = ctrl.getDrillProgress();
-		MinecraftDraw.drawInnerBox(g, rx, py + 36, rw, 104);
+		int drillH = Math.min(102, Math.max(76, (ph - 46) * 38 / 100));
+		MinecraftDraw.drawInnerBox(g, rx, py + 36, rw, drillH);
 		g.text(this.font, "Active drill", rx + 8, py + 43, MinecraftDraw.TEXT_MAIN, true);
 		String donePlain = dp.completed ? "DONE!" : (dp.drill == CoachDrill.NONE ? "Off" : (dp.current + " / " + dp.target));
 		g.text(this.font, donePlain, rx + rw - 8 - this.font.width(donePlain), py + 43,
 				dp.completed ? MinecraftDraw.COL_HIT : MinecraftDraw.COL_AQUA, true);
 
-		g.text(this.font, dp.drill.label(), rx + 8, py + 58, dp.drill == CoachDrill.NONE ? MinecraftDraw.TEXT_MUTED : MinecraftDraw.COL_CRIT, true);
-		g.text(this.font, trim(dp.drill.description(), 42), rx + 8, py + 71, MinecraftDraw.TEXT_MUTED, false);
+		g.text(this.font, trimPx(dp.drill.label(), rw - 16), rx + 8, py + 57, dp.drill == CoachDrill.NONE ? MinecraftDraw.TEXT_MUTED : MinecraftDraw.COL_CRIT, true);
+		if (drillH >= 92) {
+			g.text(this.font, trimPx(dp.drill.description(), rw - 16), rx + 8, py + 69, MinecraftDraw.TEXT_MUTED, false);
+		}
 
 		int barX = rx + 8;
-		int barY = py + 86;
+		int barY = py + 36 + drillH - 34;
 		int barW = rw - 16;
-		g.fill(barX, barY, barX + barW, barY + 8, 0xFF1F2724);
+		g.fill(barX, barY, barX + barW, barY + 7, 0xFF1F2724);
 		if (dp.target > 0) {
 			float pct = Math.min(1f, dp.current / (float) dp.target);
 			int fillW = Math.round(pct * barW);
 			if (fillW > 0) {
-				g.fill(barX, barY, barX + fillW, barY + 8, dp.completed ? MinecraftDraw.COL_HIT : MinecraftDraw.COL_AQUA);
+				g.fill(barX, barY, barX + fillW, barY + 7, dp.completed ? MinecraftDraw.COL_HIT : MinecraftDraw.COL_AQUA);
 			}
 		}
-		g.text(this.font, "Completed this session: " + dp.completionsToday, rx + 8, py + 100, MinecraftDraw.TEXT_MUTED, false);
 
-		// Right bottom: Style & Efficiency box
-		MinecraftDraw.drawInnerBox(g, rx, py + 146, rw, ph - 158);
-		g.text(this.font, "Style & efficiency", rx + 8, py + 153, MinecraftDraw.TEXT_MAIN, true);
+		// Right bottom: Style & Efficiency box (plain English, no HS/SB jargon!)
+		int styY = py + 36 + drillH + 6;
+		int styH = ph - (styY - py) - 12;
+		MinecraftDraw.drawInnerBox(g, rx, styY, rw, styH);
+		g.text(this.font, "Style & efficiency", rx + 8, styY + 7, MinecraftDraw.TEXT_MAIN, true);
 		if (rec != null && rec.summary != null) {
 			SessionSummary sum = rec.summary;
-			g.text(this.font, String.format("Aim style: §b%s§r (%.0fms lock)", sum.aimStyle, sum.avgPreClickLockMs),
-					rx + 8, py + 169, MinecraftDraw.TEXT_MAIN, false);
+			int sy = styY + 21;
+			int maxBotY = py + ph - 62;
+			g.text(this.font, trimPx(String.format(Locale.ROOT, "Style: %s (%.0fms lock)", sum.aimStyle, sum.avgPreClickLockMs), rw - 16),
+					rx + 8, sy, MinecraftDraw.TEXT_MAIN, false);
+			sy += 15;
 
-			// Airborne vs Grounded bars
-			int bw = rw - 92;
-			g.text(this.font, "Airborne", rx + 8, py + 189, MinecraftDraw.TEXT_MUTED, false);
-			g.fill(rx + 60, py + 190, rx + 60 + bw, py + 197, 0xFF1F2724);
-			if (sum.airborneSwings > 0) {
-				g.fill(rx + 60, py + 190, rx + 60 + Math.round((sum.airborneHitRatePct / 100f) * bw), py + 197, MinecraftDraw.COL_CRIT);
+			if (sy <= maxBotY) {
+				int bw = Math.max(24, rw - 92);
+				g.text(this.font, "Air", rx + 8, sy, MinecraftDraw.TEXT_MUTED, false);
+				g.fill(rx + 42, sy + 1, rx + 42 + bw, sy + 8, 0xFF1F2724);
+				if (sum.airborneSwings > 0) {
+					g.fill(rx + 42, sy + 1, rx + 42 + Math.round((sum.airborneHitRatePct / 100f) * bw), sy + 8, MinecraftDraw.COL_CRIT);
+				}
+				String airTxt = sum.airborneSwings > 0 ? String.format(Locale.ROOT, "%.0f%%", sum.airborneHitRatePct) : "-";
+				g.text(this.font, airTxt, rx + rw - 8 - this.font.width(airTxt), sy, MinecraftDraw.TEXT_MAIN, false);
+				sy += 13;
 			}
-			String airTxt = sum.airborneSwings > 0 ? String.format("%.0f%%", sum.airborneHitRatePct) : "-";
-			g.text(this.font, airTxt, rx + rw - 8 - this.font.width(airTxt), py + 189, MinecraftDraw.TEXT_MAIN, false);
-
-			g.text(this.font, "Grounded", rx + 8, py + 206, MinecraftDraw.TEXT_MUTED, false);
-			g.fill(rx + 60, py + 207, rx + 60 + bw, py + 214, 0xFF1F2724);
-			if (sum.groundedSwings > 0) {
-				g.fill(rx + 60, py + 207, rx + 60 + Math.round((sum.groundedHitRatePct / 100f) * bw), py + 214, MinecraftDraw.COL_HIT);
+			if (sy <= maxBotY) {
+				int bw = Math.max(24, rw - 92);
+				g.text(this.font, "Gnd", rx + 8, sy, MinecraftDraw.TEXT_MUTED, false);
+				g.fill(rx + 42, sy + 1, rx + 42 + bw, sy + 8, 0xFF1F2724);
+				if (sum.groundedSwings > 0) {
+					g.fill(rx + 42, sy + 1, rx + 42 + Math.round((sum.groundedHitRatePct / 100f) * bw), sy + 8, MinecraftDraw.COL_HIT);
+				}
+				String gndTxt = sum.groundedSwings > 0 ? String.format(Locale.ROOT, "%.0f%%", sum.groundedHitRatePct) : "-";
+				g.text(this.font, gndTxt, rx + rw - 8 - this.font.width(gndTxt), sy, MinecraftDraw.TEXT_MAIN, false);
+				sy += 14;
 			}
-			String gndTxt = sum.groundedSwings > 0 ? String.format("%.0f%%", sum.groundedHitRatePct) : "-";
-			g.text(this.font, gndTxt, rx + rw - 8 - this.font.width(gndTxt), py + 206, MinecraftDraw.TEXT_MAIN, false);
-
-			g.text(this.font, "Sweet spot: §a" + sum.sweetSpotRange, rx + 8, py + 225, MinecraftDraw.TEXT_MAIN, false);
-			g.text(this.font, String.format(Locale.ROOT, "W-Tap %.0f%% · Strafe %.0f%% · HS:%d · SB:%d",
-					sum.sprintResetRatePct, sum.strafeActivePct, sum.hitSelectCount, sum.shieldBreaks),
-					rx + 8, py + 239, MinecraftDraw.COL_AQUA, false);
+			if (sy <= maxBotY) {
+				g.text(this.font, trimPx("Sweet spot: " + sum.sweetSpotRange, rw - 16), rx + 8, sy, MinecraftDraw.TEXT_MAIN, false);
+				sy += 12;
+			}
+			if (sy <= maxBotY) {
+				g.text(this.font, trimPx(String.format(Locale.ROOT, "W-Tap %.0f%% · Strafe %.0f%% · Hit-Sel:%d · Shields:%d",
+						sum.sprintResetRatePct, sum.strafeActivePct, sum.hitSelectCount, sum.shieldBreaks), rw - 16),
+						rx + 8, sy, MinecraftDraw.COL_AQUA, false);
+			}
 		}
 	}
 
@@ -1142,39 +1254,39 @@ public class AimAnalyzerScreen extends Screen {
 		AimConfig cfg = ctrl.getConfig();
 		CalibrationState cs = cfg.calibration;
 		AimCalibration.SettingsSnapshot snap = ctrl.captureSettingsSnapshot(this.minecraft);
-		AimCalibration.CalibrationReport report = AimCalibration.analyze(snap, ctrl.getConfig().mouseDpi, rec, ctrl.getSessions());
+		AimCalibration.CalibrationReport report = liveCalReport;
+		if (report == null) return;
 		cachedSensBoard = report.sensLeaderboard;
 		hoveredSensRowIdx = -1;
 
-		g.text(this.font, "Settings Calibration Lab", px + 76, py + 38, MinecraftDraw.TEXT_MAIN, true);
+		g.text(this.font, "Calibration Lab", px + 76, py + 38, MinecraftDraw.TEXT_MAIN, true);
 
 		int lx = px + 10;
-		int lw = 266;
-		int rx = px + 284;
-		int rw = pw - 294;
+		int lw = coachLeftW();
+		int rx = lx + lw + 8;
+		int rw = pw - 20 - lw - 8;
 
-		// Left-top box: Guided + Auto-Step PSA Run
-		MinecraftDraw.drawInnerBox(g, lx, py + 56, lw, 122);
+		// Left-top box: Guided + Auto-Step Sens Test
+		MinecraftDraw.drawInnerBox(g, lx, py + 56, lw, 118);
 		float cm360 = AimMath.cmPer360(cfg.mouseDpi, snap.mcSensPct / 200.0);
-		g.text(this.font, "Sensitivity calibration", lx + 8, py + 62, MinecraftDraw.TEXT_MAIN, true);
+		g.text(this.font, "Sens tuning", lx + 8, py + 62, MinecraftDraw.TEXT_MAIN, true);
 		String curTxt = String.format(Locale.ROOT, "%d%% · %.1f cm/360°", snap.mcSensPct, cm360);
 		g.text(this.font, curTxt, lx + lw - 8 - this.font.width(curTxt), py + 62, MinecraftDraw.COL_AQUA, false);
-		g.text(this.font, trim(report.guidedReason, 42), lx + 8, py + 78, MinecraftDraw.TEXT_MUTED, false);
+		g.text(this.font, trimPx(report.guidedReason, lw - 16), lx + 8, py + 78, MinecraftDraw.TEXT_MUTED, false);
 
-		// Divider for Auto-Step section
-		MinecraftDraw.drawHLine(g, lx + 6, lx + lw - 6, py + 116, MinecraftDraw.BORDER_LIGHT);
+		MinecraftDraw.drawHLine(g, lx + 6, lx + lw - 6, py + 114, MinecraftDraw.BORDER_LIGHT);
 		String statusTxt = cs.runActive
 				? String.format(Locale.ROOT, "§aRUNNING §r· Step %d/%d",
 				Math.min(cs.currentStepIdx + 1, Math.max(1, cs.plannedStepsPct.size())),
 				Math.max(1, cs.plannedStepsPct.size()))
-				: "Auto-Step PSA Run (between matches)";
-		g.text(this.font, statusTxt, lx + 8, py + 122, MinecraftDraw.TEXT_MAIN, false);
+				: "Auto-Step Sens Test (manual apply)";
+		g.text(this.font, trimPx(statusTxt, lw - 16), lx + 8, py + 121, MinecraftDraw.TEXT_MAIN, false);
 
 		String bracket;
 		if (!cs.plannedStepsPct.isEmpty()) {
 			StringBuilder sb = new StringBuilder("[");
 			for (int i = 0; i < cs.plannedStepsPct.size(); i++) {
-				if (i > 0) sb.append(" → ");
+				if (i > 0) sb.append("→");
 				int v = cs.plannedStepsPct.get(i);
 				if (cs.runActive && i == cs.currentStepIdx) sb.append("§b").append(v).append("%§7");
 				else sb.append(v).append("%");
@@ -1183,38 +1295,40 @@ public class AimAnalyzerScreen extends Screen {
 			bracket = sb.toString();
 		} else {
 			bracket = cs.lastActionNote != null && !cs.lastActionNote.isBlank()
-					? trim(cs.lastActionNote, 42)
+					? cs.lastActionNote
 					: "Click Start to test a 4-step sens bracket.";
 		}
-		g.text(this.font, bracket, lx + 8, py + 137, MinecraftDraw.TEXT_MUTED, false);
+		g.text(this.font, trimPx(bracket, lw - 16), lx + 8, py + 134, MinecraftDraw.TEXT_MUTED, false);
 
-		// Left-bottom box: Sensitivity & FOV Leaderboard
-		MinecraftDraw.drawInnerBox(g, lx, py + 184, lw, ph - 196);
-		g.text(this.font, "Sensitivity leaderboard", lx + 8, py + 190, MinecraftDraw.TEXT_MAIN, true);
-		g.text(this.font, "Click to apply", lx + lw - 8 - this.font.width("Click to apply"), py + 190, MinecraftDraw.TEXT_MUTED, false);
+		// Left-bottom box: Sensitivity & FOV Leaderboard (clamped cleanly inside panel!)
+		int lbY = py + 180;
+		int lbH = ph - (lbY - py) - 12;
+		MinecraftDraw.drawInnerBox(g, lx, lbY, lw, lbH);
+		g.text(this.font, "Sens leaderboard", lx + 8, lbY + 6, MinecraftDraw.TEXT_MAIN, true);
+		g.text(this.font, "Click row", lx + lw - 8 - this.font.width("Click row"), lbY + 6, MinecraftDraw.TEXT_MUTED, false);
 
 		sensBoardX = lx + 6;
-		sensBoardY = py + 204;
+		sensBoardY = lbY + 20;
 		sensBoardW = lw - 12;
+		int availLbH = lbH - 36;
 		if (report.sensLeaderboard.isEmpty()) {
-			g.text(this.font, "No tested sensitivities yet.", lx + 8, py + 224, MinecraftDraw.TEXT_MUTED, false);
-			g.text(this.font, "Finish a match or click Demo.", lx + 8, py + 238, MinecraftDraw.COL_AQUA, false);
+			g.text(this.font, trimPx("No tested sensitivities yet.", lw - 16), lx + 8, sensBoardY + 4, MinecraftDraw.TEXT_MUTED, false);
 		} else {
-			int maxRows = Math.min(4, report.sensLeaderboard.size());
-			for (int i = 0; i < maxRows; i++) {
+			int maxRows = Math.max(1, Math.min(4, availLbH / 20));
+			for (int i = 0; i < Math.min(maxRows, report.sensLeaderboard.size()); i++) {
 				AimCalibration.SensBucket b = report.sensLeaderboard.get(i);
-				int ry = sensBoardY + i * 21;
+				int ry = sensBoardY + i * 20;
 				boolean isCurrent = b.sensPct == snap.mcSensPct;
-				boolean hover = mouseX >= sensBoardX && mouseX <= sensBoardX + sensBoardW && mouseY >= ry && mouseY < ry + 19;
-				g.fill(sensBoardX, ry, sensBoardX + sensBoardW, ry + 19,
+				boolean hover = mouseX >= sensBoardX && mouseX <= sensBoardX + sensBoardW && mouseY >= ry && mouseY < ry + 18;
+				g.fill(sensBoardX, ry, sensBoardX + sensBoardW, ry + 18,
 						hover ? MinecraftDraw.BG_ROW_ACTIVE : (isCurrent ? 0xD0202C27 : MinecraftDraw.BG_ROW));
-				if (i == 0) g.fill(sensBoardX, ry, sensBoardX + 3, ry + 19, MinecraftDraw.COL_HIT);
-				else if (isCurrent) g.fill(sensBoardX, ry, sensBoardX + 3, ry + 19, MinecraftDraw.COL_AQUA);
+				if (i == 0) g.fill(sensBoardX, ry, sensBoardX + 3, ry + 18, MinecraftDraw.COL_HIT);
+				else if (isCurrent) g.fill(sensBoardX, ry, sensBoardX + 3, ry + 18, MinecraftDraw.COL_AQUA);
 
-				g.text(this.font, b.sensPct + "%" + (isCurrent ? " *" : ""), sensBoardX + 8, ry + 6,
+				g.text(this.font, b.sensPct + "%" + (isCurrent ? " *" : ""), sensBoardX + 8, ry + 5,
 						i == 0 ? MinecraftDraw.COL_HIT : MinecraftDraw.TEXT_MAIN, true);
-				String mid = String.format(Locale.ROOT, "%.1f · %.0f%% Hit · %dm", b.avgAimScore, b.avgHitRatePct, b.matches);
-				g.text(this.font, mid, sensBoardX + sensBoardW - 8 - this.font.width(mid), ry + 6, MinecraftDraw.TEXT_MUTED, false);
+				String mid = String.format(Locale.ROOT, "%.1f · %.0f%% · %dm", b.avgAimScore, b.avgHitRatePct, b.matches);
+				g.text(this.font, mid, sensBoardX + sensBoardW - 8 - this.font.width(mid), ry + 5, MinecraftDraw.TEXT_MUTED, false);
 				if (hover) {
 					hoveredSensRowIdx = i;
 					g.setComponentTooltipForNextFrame(this.font, List.of(
@@ -1226,42 +1340,51 @@ public class AimAnalyzerScreen extends Screen {
 			}
 		}
 
-		// Bottom FOV line
-		MinecraftDraw.drawHLine(g, lx + 6, lx + lw - 6, py + 292, MinecraftDraw.BORDER_LIGHT);
+		// Bottom FOV line anchored cleanly inside leaderboard box
+		int fovY = lbY + lbH - 13;
+		MinecraftDraw.drawHLine(g, lx + 6, lx + lw - 6, fovY - 4, MinecraftDraw.BORDER_LIGHT);
 		String fovLine = !report.fovLeaderboard.isEmpty()
-				? String.format(Locale.ROOT, "Best FOV: %d (%.1f score · %dm)  ·  Now: %d",
-				report.fovLeaderboard.getFirst().fov, report.fovLeaderboard.getFirst().avgAimScore,
-				report.fovLeaderboard.getFirst().matches, snap.fov)
-				: ("Current FOV: " + snap.fov + " (play to rank)");
-		g.text(this.font, trim(fovLine, 42), lx + 8, py + 299, MinecraftDraw.COL_AQUA, false);
+				? String.format(Locale.ROOT, "Best FOV: %d (%.1f) · Now: %d",
+				report.fovLeaderboard.getFirst().fov, report.fovLeaderboard.getFirst().avgAimScore, snap.fov)
+				: ("FOV: " + snap.fov + " (play to rank)");
+		g.text(this.font, trimPx(fovLine, lw - 16), lx + 8, fovY, MinecraftDraw.COL_AQUA, false);
 
-		// Right column: PvP Settings Audit (4 cards)
+		// Right column: PvP Settings Audit cards sized dynamically to fit panel height!
 		MinecraftDraw.drawInnerBox(g, rx, py + 56, rw, ph - 68);
 		g.text(this.font, "PvP settings audit", rx + 8, py + 62, MinecraftDraw.TEXT_MAIN, true);
-		for (int i = 0; i < Math.min(4, report.audits.size()); i++) {
+		int auditAreaH = ph - 82;
+		int cardStep = Math.max(38, Math.min(54, auditAreaH / 4));
+		int cardH = cardStep - 4;
+		int maxVisible = Math.max(1, Math.min(4, auditAreaH / cardStep));
+		for (int i = 0; i < Math.min(maxVisible, report.audits.size()); i++) {
 			AimCalibration.SettingAudit aud = report.audits.get(i);
-			int cy = py + 74 + i * 54;
-			g.fill(rx + 6, cy, rx + rw - 6, cy + 50, MinecraftDraw.BG_ROW);
+			int cy = py + 74 + i * cardStep;
+			g.fill(rx + 6, cy, rx + rw - 6, cy + cardH, MinecraftDraw.BG_ROW);
 			int sCol = "FIX".equals(aud.status) ? MinecraftDraw.COL_MISS
 					: ("TIP".equals(aud.status) ? MinecraftDraw.COL_CRIT : MinecraftDraw.COL_HIT);
-			g.fill(rx + 6, cy, rx + 9, cy + 50, sCol);
+			g.fill(rx + 6, cy, rx + 9, cy + cardH, sCol);
 
-			g.text(this.font, aud.title, rx + 14, cy + 6, MinecraftDraw.TEXT_MAIN, true);
-			g.text(this.font, aud.status, rx + 14, cy + 19, sCol, true);
+			int titleMaxPx = "OK".equals(aud.status) ? (rw - 24) : (rw - 66);
+			g.text(this.font, trimPx(aud.title, Math.max(30, titleMaxPx)), rx + 14, cy + 5, MinecraftDraw.TEXT_MAIN, true);
+			g.text(this.font, aud.status, rx + 14, cy + 17, sCol, true);
 			String change = "OK".equals(aud.status)
 					? ("Now: " + aud.currentVal)
 					: (aud.currentVal + " → " + aud.targetVal);
-			g.text(this.font, change, rx + 42, cy + 19, MinecraftDraw.COL_AQUA, false);
-			g.text(this.font, trim(aud.reason, 42), rx + 14, cy + 34, MinecraftDraw.TEXT_MUTED, false);
+			g.text(this.font, trimPx(change, Math.max(30, rw - 52)), rx + 40, cy + 17, MinecraftDraw.COL_AQUA, false);
+			if (cardH >= 42) {
+				g.text(this.font, trimPx(aud.reason, Math.max(40, rw - 24)), rx + 14, cy + 30, MinecraftDraw.TEXT_MUTED, false);
+			}
 		}
-		g.text(this.font, "Safe: edits mc.options between matches only.", rx + 8, py + 296, MinecraftDraw.TEXT_MUTED, false);
+		if (ph >= 295) {
+			g.text(this.font, "Backup saved before editing Minecraft settings.", rx + 8, py + ph - 14, MinecraftDraw.TEXT_MUTED, false);
+		}
 	}
 
 	private void drawDeltaLine(GuiGraphicsExtractor g, int x, int y, int w, String label, float delta, boolean higherIsBetter, String unit) {
 		g.text(this.font, label, x, y, MinecraftDraw.TEXT_MUTED, false);
 		boolean good = higherIsBetter ? delta >= 0 : delta <= 0;
 		int col = Math.abs(delta) < 0.05f ? MinecraftDraw.TEXT_MUTED : (good ? MinecraftDraw.COL_HIT : MinecraftDraw.COL_MISS);
-		String txt = String.format("%+.1f%s", delta, unit);
+		String txt = String.format(Locale.ROOT, "%+.1f%s", delta, unit);
 		g.text(this.font, txt, x + w - this.font.width(txt), y, col, true);
 	}
 
@@ -1293,7 +1416,17 @@ public class AimAnalyzerScreen extends Screen {
 				int sw = s.swings != null ? s.swings.size() : 0;
 				float hr = s.summary != null ? s.summary.hitRatePct : 0f;
 				String meta = (s.kitName != null ? s.kitName + " · " : "") + sw + "sw · " + Math.round(hr) + "%";
-				g.text(this.font, trim(meta, 32), sessListX + 26, ry + 13, MinecraftDraw.TEXT_MUTED, false);
+				g.text(this.font, trimPx(meta, sessListW - 34), sessListX + 26, ry + 13, MinecraftDraw.TEXT_MUTED, false);
+			}
+			// Vertical scroll thumb for Sessions Manager list
+			if (list.size() > maxVisible) {
+				int trackTop = sessListY + 2;
+				int trackH = sessListH - 4;
+				int thumbH = Math.max(12, Math.round((maxVisible / (float) list.size()) * trackH));
+				int maxScroll = list.size() - maxVisible;
+				int thumbY = trackTop + Math.round((sessionScroll / (float) maxScroll) * (trackH - thumbH));
+				g.fill(sessListX + sessListW - 4, trackTop, sessListX + sessListW - 1, trackTop + trackH, 0x44000000);
+				g.fill(sessListX + sessListW - 4, thumbY, sessListX + sessListW - 1, thumbY + thumbH, MinecraftDraw.BORDER_LIGHT);
 			}
 		}
 
@@ -1324,25 +1457,26 @@ public class AimAnalyzerScreen extends Screen {
 		SessionSummary sum = rec.summary;
 
 		int cardW = (pw - 26) / 2;
-		g.text(this.font, "Aim profile (vs 85 reference)", px + 12, py + 36, MinecraftDraw.TEXT_MAIN, true);
-		MinecraftDraw.drawRadar(g, this.font, px + 10, py + 48, cardW, 148, sum.radar);
+		int topH = Math.min(148, Math.max(82, (ph - 58) * 52 / 100));
+		g.text(this.font, "Aim profile (vs 85 ref)", px + 12, py + 36, MinecraftDraw.TEXT_MAIN, true);
+		MinecraftDraw.drawRadar(g, this.font, px + 10, py + 48, cardW, topH, sum.radar);
 
-		g.text(this.font, "Impact reticle (ΔYaw° × ΔPitch°)", px + 18 + cardW, py + 36, MinecraftDraw.TEXT_MAIN, true);
-		hoveredReticleIdx = MinecraftDraw.drawAngularReticle(g, this.font, px + 16 + cardW, py + 48, cardW, 148, rec.swings, mouseX, mouseY);
+		g.text(this.font, "Impact reticle (ΔYaw × ΔPitch)", px + 18 + cardW, py + 36, MinecraftDraw.TEXT_MAIN, true);
+		hoveredReticleIdx = MinecraftDraw.drawAngularReticle(g, this.font, px + 16 + cardW, py + 48, cardW, topH, rec.swings, mouseX, mouseY);
 		if (hoveredReticleIdx >= 0 && hoveredReticleIdx < rec.swings.size()) {
 			SwingRecord rs = rec.swings.get(hoveredReticleIdx);
 			List<Component> tip = List.of(
 					Component.literal("#" + (hoveredReticleIdx + 1) + " · " + rs.verdict.name()
 							+ (rs.missReason != null ? " (" + rs.missReason.label() + ")" : "")),
-					Component.literal(String.format("ΔYaw %+.1f° · ΔPitch %+.1f°", rs.deltaYawDeg, rs.deltaPitchDeg)),
+					Component.literal(String.format(Locale.ROOT, "ΔYaw %+.1f° · ΔPitch %+.1f°", rs.deltaYawDeg, rs.deltaPitchDeg)),
 					Component.literal("§7Click to inspect in Swings")
 			);
 			g.setComponentTooltipForNextFrame(this.font, tip, mouseX, mouseY);
 		}
 
-		// Bottom 3 cards: Reach, Weapons, Fights
-		int by = py + 202;
-		int bh = ph - 214;
+		// Bottom 3 cards scaled proportionally so Weapons & Reach are NEVER blank at 1080p Scale 4!
+		int by = py + 48 + topH + 6;
+		int bh = ph - (by - py) - 12;
 		int tw = (pw - 32) / 3;
 
 		MinecraftDraw.drawReachHistogram(g, this.font, px + 10, by, tw, bh, sum.spacingBuckets, sum.sweetSpotRange);
@@ -1351,23 +1485,27 @@ public class AimAnalyzerScreen extends Screen {
 		int fx = px + 22 + tw * 2;
 		MinecraftDraw.drawInnerBox(g, fx, by, tw, bh);
 		g.text(this.font, "Fights (" + sum.engagements.size() + ")", fx + 6, by + 6, MinecraftDraw.TEXT_MAIN, true);
-		int fy = by + 20;
-		for (int i = 0; i < Math.min(5, sum.engagements.size()) && fy <= by + bh - 12; i++) {
-			EngagementStats e = sum.engagements.get(i);
-			boolean fHover = mouseX >= fx + 4 && mouseX <= fx + tw - 4 && mouseY >= fy - 1 && mouseY <= fy + 12;
-			if (fHover) {
-				hoveredFightIdx = i;
-				g.fill(fx + 4, fy - 1, fx + tw - 4, fy + 12, 0x22FFFFFF);
-				List<Component> tip = List.of(
-						Component.literal("Fight F" + e.index + " (" + e.swings + " sw · First hit " + (e.firstHitLanded ? "WON" : "LOST") + ")"),
-						Component.literal("§7Click to inspect fight")
-				);
-				g.setComponentTooltipForNextFrame(this.font, tip, mouseX, mouseY);
+		if (sum.engagements.isEmpty()) {
+			g.text(this.font, "No data", fx + 6, by + 22, MinecraftDraw.TEXT_MUTED, false);
+		} else {
+			int fy = by + 20;
+			for (int i = 0; i < Math.min(5, sum.engagements.size()) && fy <= by + bh - 12; i++) {
+				EngagementStats e = sum.engagements.get(i);
+				boolean fHover = mouseX >= fx + 4 && mouseX <= fx + tw - 4 && mouseY >= fy - 1 && mouseY <= fy + 12;
+				if (fHover) {
+					hoveredFightIdx = i;
+					g.fill(fx + 4, fy - 1, fx + tw - 4, fy + 12, 0x22FFFFFF);
+					List<Component> tip = List.of(
+							Component.literal("Fight F" + e.index + " (" + e.swings + " sw · First hit " + (e.firstHitLanded ? "WON" : "LOST") + ")"),
+							Component.literal("§7Click to inspect fight")
+					);
+					g.setComponentTooltipForNextFrame(this.font, tip, mouseX, mouseY);
+				}
+				String row = String.format(Locale.ROOT, "F%d %dsw %.0f%% 1st:%s",
+						e.index, e.swings, e.hitRatePct, e.firstHitLanded ? "§aW§f" : "§cL§f");
+				g.text(this.font, trimPx(row, tw - 12), fx + 6, fy, MinecraftDraw.TEXT_MAIN, false);
+				fy += 15;
 			}
-			String row = String.format("F%d  %dsw  %.0f%%  %dc  %s",
-					e.index, e.swings, e.hitRatePct, e.crits, e.firstHitLanded ? "§aW§f" : "§cL§f");
-			g.text(this.font, row, fx + 6, fy, MinecraftDraw.TEXT_MAIN, false);
-			fy += 15;
 		}
 	}
 
@@ -1438,25 +1576,28 @@ public class AimAnalyzerScreen extends Screen {
 			g.text(this.font, sel.verdict.name(), tx + 8, pathY + 8, MinecraftDraw.verdictColor(sel.verdict), true);
 			g.text(this.font, sel.missReason != null ? sel.missReason.label() : "Landed clean", tx + 8, pathY + 20, MinecraftDraw.TEXT_MUTED, false);
 			String[][] rows = {
-					{ "Yaw err", String.format("%+.2f°", sel.deltaYawDeg) },
-					{ "Pitch err", String.format("%+.2f°", sel.deltaPitchDeg) },
-					{ "Distance", sel.hasTarget ? String.format("%.2f b", sel.targetDistanceBlocks) : "n/a" },
-					{ "Cooldown", String.format("%.0f%%", sel.cooldownPct) },
-					{ "Flick", String.format("%.0f °/s", sel.flickDegPerSec) },
-					{ "Peak vel", String.format("%.0f °/s", sel.peakVelDegPerSec) },
-					{ "Overshoot", String.format("%.1f° (%.0f%%)", sel.overshootDeg, sel.overshootRatio * 100f) },
-					{ "Recovery", sel.recoveryMs != null ? String.format("%.0f ms", sel.recoveryMs) : "n/a" },
-					{ "Hit reg", sel.hitRegMs != null ? String.format("%.0f ms", sel.hitRegMs) : "n/a" },
-					{ "Smooth", String.format("%.0f / 100", sel.smoothness) },
-					{ "Shake", String.format("%.1f", sel.clickShake) },
-					{ "Approach", sel.approachDir },
+					{ "Yaw", String.format(Locale.ROOT, "%+.2f°", sel.deltaYawDeg) },
+					{ "Pitch", String.format(Locale.ROOT, "%+.2f°", sel.deltaPitchDeg) },
+					{ "Dist", sel.hasTarget ? String.format(Locale.ROOT, "%.2f b", sel.targetDistanceBlocks) : "n/a" },
+					{ "CD", String.format(Locale.ROOT, "%.0f%%", sel.cooldownPct) },
+					{ "Flick", String.format(Locale.ROOT, "%.0f °/s", sel.flickDegPerSec) },
+					{ "Peak", String.format(Locale.ROOT, "%.0f °/s", sel.peakVelDegPerSec) },
+					{ "Over", String.format(Locale.ROOT, "%.1f° (%.0f%%)", sel.overshootDeg, sel.overshootRatio * 100f) },
+					{ "Recov", sel.recoveryMs != null ? String.format(Locale.ROOT, "%.0f ms", sel.recoveryMs) : "n/a" },
+					{ "Reg", sel.hitRegMs != null ? String.format(Locale.ROOT, "%.0f ms", sel.hitRegMs) : "n/a" },
+					{ "Smooth", String.format(Locale.ROOT, "%.0f/100", sel.smoothness) },
+					{ "Shake", String.format(Locale.ROOT, "%.1f", sel.clickShake) },
+					{ "Dir", sel.approachDir },
 			};
-			int ry = pathY + 38;
+			int ry = pathY + 36;
+			int rowStep = pathH < 210 ? 12 : 14;
 			for (String[] r : rows) {
-				g.text(this.font, r[0], tx + 8, ry, MinecraftDraw.TEXT_MUTED, false);
-				g.text(this.font, r[1], tx + tw - 8 - this.font.width(r[1]), ry, MinecraftDraw.TEXT_MAIN, false);
-				ry += 15;
-				if (ry > pathY + pathH - 14) break;
+				g.text(this.font, r[0], tx + 6, ry, MinecraftDraw.TEXT_MUTED, false);
+				int valMax = Math.max(24, tw - 46);
+				String val = trimPx(r[1], valMax);
+				g.text(this.font, val, tx + tw - 6 - this.font.width(val), ry, MinecraftDraw.TEXT_MAIN, false);
+				ry += rowStep;
+				if (ry > pathY + pathH - 12) break;
 			}
 		}
 	}
@@ -1472,8 +1613,8 @@ public class AimAnalyzerScreen extends Screen {
 				&& this.minecraft.gameMode != null
 				&& (this.minecraft.gameMode.getPlayerMode() == GameType.SPECTATOR
 				|| this.minecraft.gameMode.getPlayerMode() == GameType.CREATIVE);
-		String stReason = ctrl.getMatchGate().stateReason(
-				inWorld, inSpecOrCreative, ctrl.getLiveNearestOpponentDist(), ctrl.getLiveMaxReach(), cfg, System.currentTimeMillis()
+		String stReason = ctrl.getMatchGate().stateReasonFairPlay(
+				inWorld, inSpecOrCreative, cfg, System.currentTimeMillis()
 		);
 
 		if (!advancedSettingsOpen) {
@@ -1490,7 +1631,7 @@ public class AimAnalyzerScreen extends Screen {
 			int rw = pw - 284;
 			MinecraftDraw.drawInnerBox(g, rx, py + 84, rw, ph - 96);
 			g.text(this.font, "Live status", rx + 10, py + 94, MinecraftDraw.TEXT_MAIN, true);
-			g.text(this.font, "State: §b" + trim(stReason, 32), rx + 10, py + 114, MinecraftDraw.TEXT_MAIN, false);
+			g.text(this.font, "State: §b" + trimPx(stReason, Math.max(40, rw - 52)), rx + 10, py + 114, MinecraftDraw.TEXT_MAIN, false);
 
 			SessionRecord cur = ctrl.getCurrentSession();
 			String opp = (cur != null && cur.opponentName != null) ? cur.opponentName : "Detecting...";
@@ -1541,7 +1682,7 @@ public class AimAnalyzerScreen extends Screen {
 			int maxRows = Math.min(5, lines.size());
 			for (int i = 0; i < maxRows; i++) {
 				String line = lines.get(lines.size() - 1 - i);
-				g.text(this.font, trim(line, 44), rx, py + 56 + i * 22, MinecraftDraw.TEXT_MUTED, false);
+				g.text(this.font, trimPx(line, Math.max(40, rw - 66)), rx, py + 56 + i * 22, MinecraftDraw.TEXT_MUTED, false);
 			}
 		}
 
@@ -1782,6 +1923,15 @@ public class AimAnalyzerScreen extends Screen {
 			}
 		}
 		if (sessionsViewOpen) {
+			if ((event.key() == InputConstants.KEY_RETURN || event.key() == InputConstants.KEY_NUMPADENTER)
+					&& renameBox != null && renameBox.isFocused()) {
+				SessionRecord cur = AimSessionController.get().getCurrentSession();
+				if (cur != null) {
+					AimSessionController.get().renameSession(cur, renameBox.getValue());
+					rebuildWidgets();
+				}
+				return true;
+			}
 			return super.keyPressed(event);
 		}
 		if (activeTab == Tab.SWINGS) {
@@ -1813,6 +1963,14 @@ public class AimAnalyzerScreen extends Screen {
 	@Override
 	public boolean isPauseScreen() {
 		return false;
+	}
+
+	private String trimPx(String s, int maxPx) {
+		if (s == null || s.isEmpty() || maxPx <= 0) return "";
+		if (this.font.width(s) <= maxPx) return s;
+		int ell = this.font.width("..");
+		if (maxPx <= ell) return "";
+		return this.font.plainSubstrByWidth(s, maxPx - ell) + "..";
 	}
 
 	private static String trim(String s, int max) {

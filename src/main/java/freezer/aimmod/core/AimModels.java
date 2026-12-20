@@ -108,7 +108,7 @@ public final class AimModels {
 	public enum CoachDrill {
 		NONE("None", "Goal", "No active drill", 0),
 		FULL_COOLDOWN_STREAK("Cooldown Discipline", "CD", "Land 15 full-charge hits (>=90% CD) in a row", 15),
-		PITCH_LOCK("Pitch Lock", "Pitch", "Keep eye-level pitch err <= 3.0° on 20 swings", 20),
+		PITCH_LOCK("Pitch Lock", "Pitch", "Streak 20 swings within 3.0° of eye level", 20),
 		FIRST_HIT_HUNTER("First-Hit Hunter", "1stHit", "Win 5 opening fight hits", 5),
 		CLEAN_FINISH("Anti-Overflick", "Clean", "Land 15 hits with overshoot < 12%", 15),
 		CRIT_CONTROL("Controlled Crits", "Crits", "Land 8 airborne crits cleanly", 8),
@@ -309,6 +309,10 @@ public final class AimModels {
 	}
 
 	public static final class SessionRecord {
+		public static final java.util.regex.Pattern UUID_PATTERN =
+				java.util.regex.Pattern.compile("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
+
+		public int schemaVersion = 2;
 		public String id;
 		public String name;
 		public boolean customName;
@@ -327,6 +331,31 @@ public final class AimModels {
 		public float weaponCooldownMs = 625.0f;
 		public List<SwingRecord> swings = new ArrayList<>();
 		public SessionSummary summary = new SessionSummary();
+
+		public void sanitize() {
+			if (id == null || !UUID_PATTERN.matcher(id).matches()) {
+				id = java.util.UUID.randomUUID().toString();
+			}
+			if (startedAtIso == null) startedAtIso = "";
+			if (swings == null) {
+				swings = new ArrayList<>();
+			} else {
+				swings.removeIf(s -> s == null || s.verdict == null);
+			}
+			if (summary == null) {
+				summary = new SessionSummary();
+			}
+			if (summary.missCounts == null) summary.missCounts = new EnumMap<>(MissReason.class);
+			if (summary.engagements == null) summary.engagements = new ArrayList<>();
+			if (summary.spacingBuckets == null) summary.spacingBuckets = new ArrayList<>();
+			if (summary.weaponStats == null) summary.weaponStats = new ArrayList<>();
+			if (summary.coachingTips == null) summary.coachingTips = new ArrayList<>();
+			if (summary.radar == null || summary.radar.length != 6) summary.radar = new float[6];
+			if (summary.leftSplit == null) summary.leftSplit = new DirectionSplit();
+			if (summary.rightSplit == null) summary.rightSplit = new DirectionSplit();
+			if (summary.centerSplit == null) summary.centerSplit = new DirectionSplit();
+			if (weaponCooldownMs <= 0.0f) weaponCooldownMs = 625.0f;
+		}
 	}
 
 	public static final class CalibrationState {
@@ -335,6 +364,7 @@ public final class AimModels {
 		public int matchesPerStep = 2;
 		public int currentStepIdx = 0;
 		public int matchesInCurrentStep = 0;
+		public Integer pendingStepSensPct;
 		public List<Integer> plannedStepsPct = new ArrayList<>();
 		public int bestStepSensPct = -1;
 		public float bestStepScore = -1.0f;
@@ -348,6 +378,7 @@ public final class AimModels {
 	}
 
 	public static final class AimConfig {
+		public int schemaVersion = 2;
 		public ConfigPreset preset = ConfigPreset.PVP_SERVERS;
 		public boolean autopilot = true;
 		public boolean autoCoachDrill = true;
@@ -433,8 +464,12 @@ public final class AimModels {
 			if (calibration == null) calibration = new CalibrationState();
 			calibration.matchesPerStep = Math.max(1, Math.min(5, calibration.matchesPerStep));
 			if (calibration.plannedStepsPct == null) calibration.plannedStepsPct = new ArrayList<>();
-			if (startPhrases == null || startPhrases.isEmpty()) startPhrases = defaultStartPhrases();
-			if (endPhrases == null || endPhrases.isEmpty()) endPhrases = defaultEndPhrases();
+			if (startPhrases == null) startPhrases = defaultStartPhrases();
+			startPhrases.removeIf(p -> p == null || p.isBlank());
+			if (startPhrases.isEmpty()) startPhrases = defaultStartPhrases();
+			if (endPhrases == null) endPhrases = defaultEndPhrases();
+			endPhrases.removeIf(p -> p == null || p.isBlank());
+			if (endPhrases.isEmpty()) endPhrases = defaultEndPhrases();
 		}
 
 		public static List<String> defaultStartPhrases() {
@@ -471,7 +506,6 @@ public final class AimModels {
 					"you died!",
 					"you were eliminated",
 					"you have been eliminated",
-					"disconnected",
 					"welcome to"
 			));
 		}

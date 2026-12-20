@@ -11,7 +11,24 @@ import java.util.*;
 public final class AimCoach {
 	private AimCoach() {}
 
+	public enum HabitType {
+		PANIC_CLICKING,
+		NO_SPRINT_RESETS,
+		STRAIGHT_LINING,
+		FIRST_HIT_SPACING,
+		CRIT_GREEDING,
+		OVERFLICKING,
+		UNDERFLICKING,
+		VERTICAL_DRIFT,
+		CLICK_SHAKE,
+		SHIELD_BLOCKED,
+		DIRECTIONAL_BIAS,
+		POSITIVE,
+		OTHER
+	}
+
 	public static final class HabitDiagnosis {
+		public final HabitType type;
 		public final String title;
 		public final String severity; // "HIGH" | "MED" | "GOOD"
 		public final String evidence;
@@ -19,6 +36,11 @@ public final class AimCoach {
 		public final MissReason focusReason;
 
 		public HabitDiagnosis(String title, String severity, String evidence, String action, MissReason focusReason) {
+			this(HabitType.OTHER, title, severity, evidence, action, focusReason);
+		}
+
+		public HabitDiagnosis(HabitType type, String title, String severity, String evidence, String action, MissReason focusReason) {
+			this.type = type != null ? type : HabitType.OTHER;
 			this.title = title;
 			this.severity = severity;
 			this.evidence = evidence;
@@ -90,25 +112,23 @@ public final class AimCoach {
 			}
 		}
 
-		// Priority 3: Top HIGH/MED habit
+		// Priority 3: Top HIGH/MED habit (run diagnose() ONCE!)
 		List<HabitDiagnosis> habits = diagnose(current);
 		if (!habits.isEmpty()) {
 			HabitDiagnosis top = habits.getFirst();
 			if ("HIGH".equals(top.severity) || "MED".equals(top.severity)) {
-				CoachDrill recDrill = recommendDrillForSession(current);
-				boolean habitMatchesDrill = top.title.contains("Panic-clicking")
-						|| top.title.contains("No sprint resets")
-						|| top.title.contains("Straight-lining")
-						|| top.title.contains("First-hit spacing")
-						|| top.title.contains("Crit-greeding")
-						|| top.title.contains("Overflicking")
-						|| top.title.contains("Vertical crosshair drift");
+				CoachDrill recDrill = recommendDrillFromHabits(current, habits);
+				boolean habitMatchesDrill = switch (top.type) {
+					case PANIC_CLICKING, NO_SPRINT_RESETS, STRAIGHT_LINING,
+							FIRST_HIT_SPACING, CRIT_GREEDING, OVERFLICKING, VERTICAL_DRIFT -> true;
+					default -> false;
+				};
 				if (habitMatchesDrill && recDrill != null && recDrill != CoachDrill.NONE && recDrill != activeDrill) {
 					return new NextAction(
 							NextActionType.ACTIVATE_DRILL,
 							"PRACTICE THIS",
-							top.title + " — " + top.action,
-							top.evidence,
+							top.title,
+							top.action,
 							"Start Drill",
 							null, recDrill, top.focusReason
 					);
@@ -170,10 +190,15 @@ public final class AimCoach {
 					"Turn off Damage Tilt (" + aud.currentVal + " → 0%)",
 					aud.reason, "Fix Now", null, null, null
 			);
-			default -> new NextAction(
+			case "FOV_EFFECT" -> new NextAction(
 					NextActionType.FIX_FOV_EFFECT, badge,
 					"Turn off Dynamic FOV (" + aud.currentVal + " → 0%)",
 					aud.reason, "Fix Now", null, null, null
+			);
+			default -> new NextAction(
+					NextActionType.OPEN_CALIBRATE, badge,
+					"Review setting: " + aud.title,
+					aud.reason, "Open Lab", null, null, null
 			);
 		};
 	}
@@ -212,9 +237,9 @@ public final class AimCoach {
 
 		if (hasCrystal && hasObsidian) return "Crystal";
 		if (hasMace) return "Mace";
-		if (splashCount >= 3) return hasNethSword ? "NethPot" : "Pot";
-		if (hasShield && hasAxe) return "Axe & Shield";
+		if (splashCount >= 2) return hasNethSword ? "NethPot" : "Pot";
 		if (hasGapple && (hasLava || hasCobweb || hasBow)) return "UHC";
+		if (hasShield && hasAxe) return "Axe & Shield";
 		if (hasSword) return "Sword";
 		if (hasAxe) return "Axe";
 		return null;
@@ -222,20 +247,26 @@ public final class AimCoach {
 
 	public static CoachDrill recommendDrillForSession(SessionRecord rec) {
 		if (rec == null || rec.summary == null) return CoachDrill.FULL_COOLDOWN_STREAK;
-		List<HabitDiagnosis> habits = diagnose(rec);
-		if (!habits.isEmpty()) {
-			String top = habits.getFirst().title;
-			if (top.contains("Panic-clicking")) return CoachDrill.FULL_COOLDOWN_STREAK;
-			if (top.contains("No sprint resets")) return CoachDrill.SPRINT_RESET_MASTER;
-			if (top.contains("Straight-lining")) return CoachDrill.STRAFE_FLOW;
-			if (top.contains("First-hit spacing")) {
-				return rec.summary.firstHitRatePct < 50.0f
-						? CoachDrill.FIRST_HIT_HUNTER
-						: CoachDrill.SPACING_MASTER;
+		return recommendDrillFromHabits(rec, diagnose(rec));
+	}
+
+	private static CoachDrill recommendDrillFromHabits(SessionRecord rec, List<HabitDiagnosis> habits) {
+		if (rec == null || rec.summary == null) return CoachDrill.FULL_COOLDOWN_STREAK;
+		if (habits != null && !habits.isEmpty()) {
+			switch (habits.getFirst().type) {
+				case PANIC_CLICKING -> { return CoachDrill.FULL_COOLDOWN_STREAK; }
+				case NO_SPRINT_RESETS -> { return CoachDrill.SPRINT_RESET_MASTER; }
+				case STRAIGHT_LINING -> { return CoachDrill.STRAFE_FLOW; }
+				case FIRST_HIT_SPACING -> {
+					return rec.summary.firstHitRatePct < 50.0f
+							? CoachDrill.FIRST_HIT_HUNTER
+							: CoachDrill.SPACING_MASTER;
+				}
+				case CRIT_GREEDING -> { return CoachDrill.CRIT_CONTROL; }
+				case OVERFLICKING -> { return CoachDrill.CLEAN_FINISH; }
+				case VERTICAL_DRIFT -> { return CoachDrill.PITCH_LOCK; }
+				default -> {}
 			}
-			if (top.contains("Crit-greeding")) return CoachDrill.CRIT_CONTROL;
-			if (top.contains("Overflicking")) return CoachDrill.CLEAN_FINISH;
-			if (top.contains("Vertical crosshair drift")) return CoachDrill.PITCH_LOCK;
 		}
 		if (rec.summary.cooldownDisciplinePct < 85.0f) return CoachDrill.FULL_COOLDOWN_STREAK;
 		if (rec.summary.sprintResetRatePct < 45.0f && rec.summary.hits >= 4) {
@@ -297,7 +328,7 @@ public final class AimCoach {
 			boolean landed = swing.verdict != Verdict.MISS;
 			switch (drill) {
 				case FULL_COOLDOWN_STREAK -> {
-					if (landed && swing.cooldownPct >= 88.0f) {
+					if (landed && swing.cooldownPct >= 90.0f) {
 						current++;
 					} else {
 						current = 0;
@@ -384,6 +415,7 @@ public final class AimCoach {
 			String sev = timedMiss >= 4 ? "HIGH" : "MED";
 			MissReason focus = iframe > earlyCd ? MissReason.IFRAME_WASTE : MissReason.EARLY_COOLDOWN;
 			out.add(new HabitDiagnosis(
+					HabitType.PANIC_CLICKING,
 					"Panic-clicking in trades",
 					sev,
 					earlyCd + " early-CD + " + iframe + " i-frame misses (" + Math.round(sum.cooldownDisciplinePct) + "% disc.)",
@@ -399,6 +431,7 @@ public final class AimCoach {
 			String sev = (poorFirstHit && outReach >= 1) || outReach >= 3 ? "HIGH" : "MED";
 			String sweet = !"n/a".equals(sum.sweetSpotRange) ? " Sweet spot: " + sum.sweetSpotRange + "." : "";
 			out.add(new HabitDiagnosis(
+					HabitType.FIRST_HIT_SPACING,
 					"First-hit spacing",
 					sev,
 					String.format(Locale.ROOT, "1st-hit %.0f%% · %dx out of reach.%s", sum.firstHitRatePct, outReach, sweet),
@@ -412,6 +445,7 @@ public final class AimCoach {
 			boolean anyResetData = rec.swings.stream().anyMatch(sw -> sw.wasSprinting || sw.sprintResetBetweenHits || sw.wasStrafing);
 			if (anyResetData) {
 				out.add(new HabitDiagnosis(
+						HabitType.NO_SPRINT_RESETS,
 						"No sprint resets",
 						sum.sprintResetRatePct < 20.0f ? "HIGH" : "MED",
 						String.format(Locale.ROOT, "Only %.0f%% follow-up hits reset sprint", sum.sprintResetRatePct),
@@ -426,6 +460,7 @@ public final class AimCoach {
 			boolean anyStrafeData = rec.swings.stream().anyMatch(sw -> sw.wasSprinting || sw.sprintResetBetweenHits || sw.wasStrafing);
 			if (anyStrafeData) {
 				out.add(new HabitDiagnosis(
+						HabitType.STRAIGHT_LINING,
 						"Straight-lining",
 						"MED",
 						String.format(Locale.ROOT, "Strafing on only %.0f%% of swings", sum.strafeActivePct),
@@ -440,6 +475,7 @@ public final class AimCoach {
 				&& (sum.groundedHitRatePct - sum.airborneHitRatePct) >= 15.0f) {
 			float gap = sum.groundedHitRatePct - sum.airborneHitRatePct;
 			out.add(new HabitDiagnosis(
+					HabitType.CRIT_GREEDING,
 					"Crit-greeding",
 					gap >= 25.0f ? "HIGH" : "MED",
 					String.format(Locale.ROOT, "Airborne %.0f%% vs Grounded %.0f%% (-%.0f%%)", sum.airborneHitRatePct, sum.groundedHitRatePct, gap),
@@ -455,6 +491,7 @@ public final class AimCoach {
 			String sev = Math.abs(sum.sensitivityScore) >= 48.0f ? "HIGH" : "MED";
 			String targetSens = sum.suggestedMcSensPct != null ? (sum.suggestedMcSensPct + "% MC sens") : "lower/raise sens";
 			out.add(new HabitDiagnosis(
+					high ? HabitType.OVERFLICKING : HabitType.UNDERFLICKING,
 					title,
 					sev,
 					String.format(Locale.ROOT, "Overshoot %.0f%% · %.1f cm/360°", sum.avgOvershootPct, sum.cmPer360),
@@ -469,6 +506,7 @@ public final class AimCoach {
 			if (Math.abs(diff) >= 12.0f) {
 				String weak = diff > 0 ? "Right" : "Left";
 				out.add(new HabitDiagnosis(
+						HabitType.DIRECTIONAL_BIAS,
 						weak + "-flick weakness",
 						"MED",
 						String.format(Locale.ROOT, "L %.0f%% vs R %.0f%% (%+.0f%%)", sum.leftSplit.hitRatePct, sum.rightSplit.hitRatePct, -diff),
@@ -482,16 +520,18 @@ public final class AimCoach {
 		int vDrift = sum.missCounts.getOrDefault(MissReason.VERTICAL_DRIFT, 0);
 		if (out.size() < 4 && vDrift >= 2) {
 			out.add(new HabitDiagnosis(
+					HabitType.VERTICAL_DRIFT,
 					"Vertical crosshair drift",
 					vDrift >= 3 ? "HIGH" : "MED",
 					String.format(Locale.ROOT, "%dx vertical drift · %.0f%% stability", vDrift, sum.verticalStabilityPct),
-					"Keep crosshair locked at chest height during A/D strafes.",
+					"Keep crosshair locked at eye level during A/D strafes.",
 					MissReason.VERTICAL_DRIFT
 			));
 		}
 		int shake = sum.missCounts.getOrDefault(MissReason.CLICK_SHAKE, 0);
 		if (out.size() < 4 && shake >= 2) {
 			out.add(new HabitDiagnosis(
+					HabitType.CLICK_SHAKE,
 					"Click shake",
 					"MED",
 					shake + "x click-shake misses recorded",
@@ -502,6 +542,7 @@ public final class AimCoach {
 		int shields = sum.missCounts.getOrDefault(MissReason.SHIELD_BLOCKED, 0);
 		if (out.size() < 4 && shields >= 2) {
 			out.add(new HabitDiagnosis(
+					HabitType.SHIELD_BLOCKED,
 					"Shield-blocked swings",
 					"MED",
 					shields + "x swings absorbed by shields",
@@ -513,6 +554,7 @@ public final class AimCoach {
 		// 7. Positive reinforcement card
 		if (out.size() < 4 && (sum.aimScore >= 80.0f || sum.hitRatePct >= 75.0f || out.isEmpty())) {
 			out.add(new HabitDiagnosis(
+					HabitType.POSITIVE,
 					"Strong " + sum.aimStyle.toLowerCase(Locale.ROOT) + " form",
 					"GOOD",
 					String.format(Locale.ROOT, "Score %.1f (%s) · %.0f%% Hit · %.0f%% Smooth", sum.aimScore, sum.aimGrade, sum.hitRatePct, sum.avgSmoothness),

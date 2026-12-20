@@ -26,17 +26,34 @@ public class HudPositionScreen extends Screen {
 	@Override
 	protected void init() {
 		int cx = this.width / 2;
+		AimConfig cfg = AimSessionController.get().getConfig();
 		addRenderableWidget(Button.builder(Component.literal("Reset"), btn -> {
-			AimConfig cfg = AimSessionController.get().getConfig();
-			cfg.hudX = 8;
-			cfg.hudY = 8;
+			AimConfig c = AimSessionController.get().getConfig();
+			c.hudX = 8;
+			c.hudY = 8;
 			AimSessionController.get().saveConfig();
-		}).bounds(cx - 84, this.height - 34, 80, 20).build());
+		}).bounds(cx - 122, this.height - 34, 70, 20).build());
+
+		addRenderableWidget(Button.builder(
+				Component.literal("Opacity: " + Math.round(cfg.hudOpacity * 100f) + "%"),
+				btn -> {
+					AimConfig c = AimSessionController.get().getConfig();
+					float next = c.hudOpacity < 0.55f ? 0.65f : (c.hudOpacity < 0.75f ? 0.85f : (c.hudOpacity < 0.95f ? 1.0f : 0.45f));
+					c.hudOpacity = next;
+					btn.setMessage(Component.literal("Opacity: " + Math.round(next * 100f) + "%"));
+					AimSessionController.get().saveConfig();
+				}
+		).bounds(cx - 48, this.height - 34, 96, 20).build());
 
 		addRenderableWidget(Button.builder(Component.literal("Done"), btn -> {
-			AimSessionController.get().saveConfig();
-			if (this.minecraft != null) this.minecraft.gui.setScreen(parent);
-		}).bounds(cx + 4, this.height - 34, 80, 20).build());
+			onClose();
+		}).bounds(cx + 52, this.height - 34, 70, 20).build());
+	}
+
+	@Override
+	public void onClose() {
+		AimSessionController.get().saveConfig();
+		if (this.minecraft != null) this.minecraft.gui.setScreen(parent);
 	}
 
 	private int clampedX(AimConfig cfg) {
@@ -44,7 +61,8 @@ public class HudPositionScreen extends Screen {
 	}
 
 	private int clampedY(AimConfig cfg, int h) {
-		return Math.max(2, Math.min(Math.max(2, this.height - h - 2), cfg.hudY));
+		// Leave clearance above bottom buttons so HUD plate can never get trapped behind Reset/Done.
+		return Math.max(2, Math.min(Math.max(2, this.height - h - 42), cfg.hudY));
 	}
 
 	@Override
@@ -61,6 +79,9 @@ public class HudPositionScreen extends Screen {
 		g.fill(x + AimHudOverlay.HUD_WIDTH, y, x + AimHudOverlay.HUD_WIDTH + 1, y + h, 0xFF5EEAD4);
 		AimHudOverlay.renderAt(g, this.font, x, y, cfg.hudOpacity, this.minecraft);
 
+		if (!cfg.hudEnabled) {
+			g.centeredText(this.font, "§eHUD is currently OFF — enable in Settings or /aim hud", this.width / 2, 12, MinecraftDraw.COL_CRIT);
+		}
 		g.centeredText(this.font, "Drag the HUD plate to reposition it", this.width / 2, this.height - 52, MinecraftDraw.TEXT_MAIN);
 		super.extractRenderState(g, mouseX, mouseY, a);
 	}
@@ -91,8 +112,8 @@ public class HudPositionScreen extends Screen {
 		if (dragging) {
 			AimConfig cfg = AimSessionController.get().getConfig();
 			int h = AimHudOverlay.currentHeight(cfg);
-			cfg.hudX = Math.max(2, Math.min(this.width - AimHudOverlay.HUD_WIDTH - 2, (int) event.x() - dragOffX));
-			cfg.hudY = Math.max(2, Math.min(this.height - h - 2, (int) event.y() - dragOffY));
+			cfg.hudX = Math.max(2, Math.min(Math.max(2, this.width - AimHudOverlay.HUD_WIDTH - 2), (int) event.x() - dragOffX));
+			cfg.hudY = Math.max(2, Math.min(Math.max(2, this.height - h - 42), (int) event.y() - dragOffY));
 			return true;
 		}
 		return super.mouseDragged(event, dx, dy);

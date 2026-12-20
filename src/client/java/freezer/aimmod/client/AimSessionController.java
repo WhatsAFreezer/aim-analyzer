@@ -4,9 +4,12 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import freezer.aimmod.core.AimCalibration;
 import freezer.aimmod.core.AimCoach;
+import freezer.aimmod.core.AimGeometry;
 import freezer.aimmod.core.AimMath;
 import freezer.aimmod.core.AimModels.*;
 import freezer.aimmod.core.MatchGate;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ServerData;
@@ -39,22 +42,30 @@ import net.minecraft.world.scores.Scoreboard;
 import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Central client controller: manages config/session persistence in config/aim-analyzer/,
  * exact 3D post-click angular error computation, MatchGate filtering, and demo duel generation.
  */
 public final class AimSessionController {
+	private static final Logger LOGGER = LoggerFactory.getLogger("aim-analyzer");
 	private static final AimSessionController INSTANCE = new AimSessionController();
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+	private static final Gson GSON_COMPACT = new Gson();
+	private static final int MAX_SAVED_SESSIONS = 40;
+	private static final int MAX_SWINGS_PER_SESSION = 1500;
+	private static final long PERSIST_DEBOUNCE_MS = 10_000L;
 
 	private final MatchGate matchGate = new MatchGate();
 	private final Deque<PendingSwing> pendingSwings = new ArrayDeque<>();
@@ -65,7 +76,9 @@ public final class AimSessionController {
 	private String lastDebriefSessionId;
 	private int lastDebriefSwingCount;
 	private String lastCalibratedSessionId;
-	private static final int MAX_SAVED_SESSIONS = 40;
+	private volatile long dataVersion = 0L;
+	private SessionRecord dirtySession;
+	private long dirtySinceMs = -1L;
 	private static final ExecutorService IO_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
 		Thread t = new Thread(r, "aim-analyzer-io");
 		t.setDaemon(true);
@@ -88,8 +101,7 @@ public final class AimSessionController {
 	private Vec3 lastPlayerPos;
 	private int lastPlayerHurtTime;
 	private boolean wasDead;
-	private volatile float liveNearestOpponentDist = Float.POSITIVE_INFINITY;
-	private volatile float liveMaxReach = 3.0f;
+	private float liveMaxReach = 3.0f;
 
 	private static final class PendingSwing {
 		long clickNs;
@@ -143,7 +155,9 @@ public final class AimSessionController {
 		configFile = configDir.resolve("config.json");
 		try {
 			Files.createDirectories(sessionsDir);
-		} catch (IOException ignored) {}
+		} catch (IOException e) {
+			LOGGER.warn("Failed to create sessions directory {}", sessionsDir, e);
+		}
 
 		loadConfig();
 		drillProgress.reset(config.activeDrill);
@@ -153,15 +167,55 @@ public final class AimSessionController {
 		} else {
 			currentSession = sessions.getFirst();
 		}
+		bumpDataVersion();
 	}
+
+	public synchronized void shutdown() {
+		flushDirtySession();
+		IO_EXECUTOR.shutdown();
+		try {
+			if (!IO_EXECUTOR.awaitTermination(2, TimeUnit.SECONDS)) {
+				IO_EXECUTOR.shutdownNow();
+			}
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			IO_EXECUTOR.shutdownNow();
+		}
+	}
+
+	public long getDataVersion() { return dataVersion; }
+	private void bumpDataVersion() { dataVersion++; }
 
 	public synchronized AimConfig getConfig() { return config; }
 	public synchronized MatchGate getMatchGate() { return matchGate; }
 	public synchronized List<SessionRecord> getSessions() { return new ArrayList<>(sessions); }
 	public synchronized SessionRecord getCurrentSession() { return currentSession; }
 	public synchronized AimCoach.DrillProgress getDrillProgress() { return drillProgress; }
-	public float getLiveNearestOpponentDist() { return liveNearestOpponentDist; }
 	public float getLiveMaxReach() { return liveMaxReach; }
+
+	public synchronized boolean toggleHud() {
+		config.hudEnabled = !config.hudEnabled;
+		saveConfig();
+		return config.hudEnabled;
+	}
+
+	public synchronized Boolean toggleF8Override() {
+		matchGate.toggleF8Override();
+		bumpDataVersion();
+		return matchGate.getManualOverride();
+	}
+
+	public synchronized void setMatchGateMode(MatchGateMode mode) {
+		if (mode == null) return;
+		config.matchGateMode = mode;
+		saveConfig();
+	}
+
+	public synchronized MatchGateMode cycleMatchGateMode() {
+		config.matchGateMode = config.matchGateMode.next();
+		saveConfig();
+		return config.matchGateMode;
+	}
 
 	public synchronized void cycleActiveDrill() {
 		config.activeDrill = config.activeDrill.next();
@@ -185,18 +239,27 @@ public final class AimSessionController {
 		if (trimmed.isEmpty()) return;
 		rec.name = trimmed.length() > 36 ? trimmed.substring(0, 36) : trimmed;
 		rec.customName = true;
-		persistSession(rec);
+		persistSessionNow(rec);
+		bumpDataVersion();
 	}
 
 	public synchronized void deleteSession(SessionRecord rec) {
 		if (rec == null) return;
 		sessions.remove(rec);
-		if (sessionsDir != null && rec.id != null) {
-			Path file = sessionsDir.resolve(rec.id + ".json");
+		// Prevent pending swings from resurrecting a deleted session 160ms later!
+		pendingSwings.removeIf(ps -> ps.targetSession == rec);
+		if (dirtySession == rec) {
+			dirtySession = null;
+			dirtySinceMs = -1L;
+		}
+		Path file = safeSessionFile(rec.id);
+		if (file != null) {
 			IO_EXECUTOR.submit(() -> {
 				try {
 					Files.deleteIfExists(file);
-				} catch (IOException ignored) {}
+				} catch (IOException e) {
+					LOGGER.warn("Failed to delete session file {}", file, e);
+				}
 			});
 		}
 		if (currentSession == rec) {
@@ -206,6 +269,7 @@ public final class AimSessionController {
 				currentSession = sessions.getFirst();
 			}
 		}
+		bumpDataVersion();
 	}
 
 	public synchronized boolean copyDiscordSummaryToClipboard(Minecraft mc, SessionRecord rec) {
@@ -316,6 +380,8 @@ public final class AimSessionController {
 		mc.options.damageTiltStrength().set(Math.max(0.0, Math.min(1.0, config.calibration.backupDamageTilt)));
 		mc.options.save();
 		config.calibration.runActive = false;
+		config.calibration.hasBackup = false; // Allow next change to snapshot current user settings!
+		config.calibration.pendingStepSensPct = null;
 		config.calibration.lastActionNote = "Reverted to original MC settings backup.";
 		saveConfig();
 		return true;
@@ -326,7 +392,11 @@ public final class AimSessionController {
 		AimCalibration.SettingsSnapshot snap = captureSettingsSnapshot(mc);
 		float sensScore = (currentSession != null && currentSession.summary != null)
 				? currentSession.summary.sensitivityScore : 0f;
-		AimCalibration.startRun(config.calibration, snap, config.mouseDpi, sensScore);
+		int initial = AimCalibration.startRun(config.calibration, snap, config.mouseDpi, sensScore);
+		if (Math.abs(snap.mcSensPct - initial) > 1) {
+			config.calibration.pendingStepSensPct = initial;
+			config.calibration.lastActionNote = "Step 1 ready: apply " + initial + "% sens to start.";
+		}
 		saveConfig();
 	}
 
@@ -389,24 +459,28 @@ public final class AimSessionController {
 			mc.gui.chatListener().handleSystemMessage(line, false);
 		}
 
-		// 3. Opt-in Auto-Step Calibration progression (STRICTLY on genuine LEFT_MATCH, never mid-fight idle split!)
+		// 3. Opt-in Auto-Step Calibration progression (NEVER silently mutate sensitivity on chat/teleport events!)
 		if (allowCalibrationApply && config.calibration.runActive && count >= 6
 				&& !Objects.equals(currentSession.id, lastCalibratedSessionId)) {
 			lastCalibratedSessionId = currentSession.id;
 			if (currentSession.mcSensPct == null) {
 				stampSessionSettings(currentSession, mc);
 			}
-			persistSession(currentSession);
+			persistSessionNow(currentSession);
 
 			AimCalibration.StepResult res = AimCalibration.onMatchFinished(config.calibration, currentSession, sessions);
 			saveConfig();
 			if ((res.action == AimCalibration.StepAction.APPLY_SENS
 					|| res.action == AimCalibration.StepAction.COMPLETED_LOCK_BEST)
 					&& res.newSensPct != null) {
-				applySensitivityPct(mc, res.newSensPct);
+				int nextPct = res.newSensPct;
 				if (mc.gui != null) {
 					MutableComponent calLine = Component.literal("§7[Coach] §b" + res.message + " ")
-							.append(Component.literal("§a[Lab]").withStyle(style -> style
+							.append(Component.literal("§a[Apply " + nextPct + "%]").withStyle(style -> style
+									.withClickEvent(new ClickEvent.RunCommand("/aim applysens " + nextPct))
+									.withHoverEvent(new HoverEvent.ShowText(Component.literal("Click to apply " + nextPct + "% sens (backup saved)")))))
+							.append(Component.literal(" "))
+							.append(Component.literal("§7[Lab]").withStyle(style -> style
 									.withClickEvent(new ClickEvent.RunCommand("/aim calibrate"))
 									.withHoverEvent(new HoverEvent.ShowText(Component.literal("Click to open Calibration Lab")))));
 					mc.gui.chatListener().handleSystemMessage(calLine, false);
@@ -420,18 +494,43 @@ public final class AimSessionController {
 	public synchronized void selectSession(int index) {
 		if (index >= 0 && index < sessions.size()) {
 			currentSession = sessions.get(index);
+			bumpDataVersion();
+		}
+	}
+
+	private Path safeSessionFile(String id) {
+		if (sessionsDir == null || id == null || !SessionRecord.UUID_PATTERN.matcher(id).matches()) {
+			return null;
+		}
+		Path normDir = sessionsDir.toAbsolutePath().normalize();
+		Path resolved = normDir.resolve(id + ".json").normalize();
+		return resolved.startsWith(normDir) ? resolved : null;
+	}
+
+	private static void writeAtomically(Path target, String content) throws IOException {
+		Path parent = target.getParent();
+		if (parent != null) Files.createDirectories(parent);
+		Path tmp = target.resolveSibling(target.getFileName().toString() + ".tmp");
+		Files.writeString(tmp, content, StandardCharsets.UTF_8);
+		try {
+			Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+		} catch (AtomicMoveNotSupportedException e) {
+			Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
 		}
 	}
 
 	public synchronized void saveConfig() {
+		bumpDataVersion();
 		if (configFile == null) return;
 		config.sanitize();
 		final String json = GSON.toJson(config);
 		final Path target = configFile;
 		IO_EXECUTOR.submit(() -> {
 			try {
-				Files.writeString(target, json, StandardCharsets.UTF_8);
-			} catch (IOException ignored) {}
+				writeAtomically(target, json);
+			} catch (IOException e) {
+				LOGGER.warn("Failed to save config {}", target, e);
+			}
 		});
 	}
 
@@ -446,7 +545,9 @@ public final class AimSessionController {
 				loaded.sanitize();
 				config = loaded;
 			}
-		} catch (Exception ignored) {}
+		} catch (Exception e) {
+			LOGGER.warn("Failed to load config {}, using defaults", configFile, e);
+		}
 	}
 
 	private void loadSessions() {
@@ -456,53 +557,84 @@ public final class AimSessionController {
 			List<Path> files = stream.filter(p -> p.toString().endsWith(".json")).toList();
 			for (Path p : files) {
 				try {
-					SessionRecord rec = GSON.fromJson(Files.readString(p, StandardCharsets.UTF_8), SessionRecord.class);
-					if (rec != null && rec.id != null) {
-						if (rec.swings != null && !rec.swings.isEmpty()) {
+					SessionRecord rec = GSON_COMPACT.fromJson(Files.readString(p, StandardCharsets.UTF_8), SessionRecord.class);
+					if (rec != null) {
+						rec.sanitize();
+						if (!rec.swings.isEmpty()) {
 							double recSens = rec.mcSensPct != null ? rec.mcSensPct / 200.0 : currentMcSensInternal();
 							rec.summary = AimMath.computeSummary(rec.swings, recSens, config.mouseDpi, rec.weaponCooldownMs);
 							rec.summary.jumpResetCount = rec.jumpResetCount;
 						}
 						sessions.add(rec);
 					}
-				} catch (Exception ignored) {}
+				} catch (Exception e) {
+					LOGGER.warn("Skipping corrupted session file {}", p, e);
+				}
 			}
-		} catch (IOException ignored) {}
-		sessions.sort((a, b) -> String.valueOf(b.startedAtIso).compareTo(String.valueOf(a.startedAtIso)));
+		} catch (IOException e) {
+			LOGGER.warn("Failed to list sessions directory {}", sessionsDir, e);
+		}
+		sessions.sort((a, b) -> {
+			String sa = a.startedAtIso == null ? "" : a.startedAtIso;
+			String sb = b.startedAtIso == null ? "" : b.startedAtIso;
+			return sb.compareTo(sa);
+		});
 		pruneOldSessions();
 	}
 
 	private void pruneOldSessions() {
 		while (sessions.size() > MAX_SAVED_SESSIONS) {
 			SessionRecord dropped = sessions.removeLast();
-			if (sessionsDir != null && dropped != null && dropped.id != null) {
-				final Path file = sessionsDir.resolve(dropped.id + ".json");
+			Path file = dropped != null ? safeSessionFile(dropped.id) : null;
+			if (file != null) {
 				IO_EXECUTOR.submit(() -> {
 					try {
 						Files.deleteIfExists(file);
-					} catch (IOException ignored) {}
+					} catch (IOException e) {
+						LOGGER.warn("Failed to prune old session file {}", file, e);
+					}
 				});
 			}
 		}
 	}
 
-	private void persistSession(SessionRecord rec) {
-		if (sessionsDir == null || rec == null || rec.id == null) return;
-		final String json = GSON.toJson(rec);
-		final Path p = sessionsDir.resolve(rec.id + ".json");
+	private void markSessionDirty(SessionRecord rec, long nowMs) {
+		if (rec == null) return;
+		dirtySession = rec;
+		if (dirtySinceMs < 0L) dirtySinceMs = nowMs;
+	}
+
+	private void flushDirtySession() {
+		if (dirtySession != null) {
+			SessionRecord toSave = dirtySession;
+			dirtySession = null;
+			dirtySinceMs = -1L;
+			persistSessionNow(toSave);
+		}
+	}
+
+	private void persistSessionNow(SessionRecord rec) {
+		if (rec == null) return;
+		Path p = safeSessionFile(rec.id);
+		if (p == null) return;
+		final String json = GSON_COMPACT.toJson(rec);
 		IO_EXECUTOR.submit(() -> {
 			try {
-				Files.writeString(p, json, StandardCharsets.UTF_8);
-			} catch (IOException ignored) {}
+				writeAtomically(p, json);
+			} catch (IOException e) {
+				LOGGER.warn("Failed to persist session {}", p, e);
+			}
 		});
 	}
 
 	public synchronized SessionRecord startNewSession(String name) {
-		// Prevent piling up empty 0-swing sessions when auto-starting.
+		flushDirtySession();
+		// Prevent piling up empty 0-swing sessions when auto-starting; refresh startedAtIso so calibration runs keep Step 1!
 		if ((name == null || name.isBlank()) && currentSession != null
 				&& currentSession.swings.isEmpty() && !currentSession.customName) {
 			sessionOpponentHits.clear();
 			lastCommittedSwingMs = -1L;
+			currentSession.startedAtIso = Instant.now().toString();
 			currentSession.opponentName = matchGate.getOpponentName();
 			currentSession.kitName = matchGate.getKitName();
 			Minecraft mc = Minecraft.getInstance();
@@ -511,7 +643,8 @@ public final class AimSessionController {
 			}
 			autoNameSession(currentSession);
 			stampSessionSettings(currentSession, mc);
-			persistSession(currentSession);
+			persistSessionNow(currentSession);
+			bumpDataVersion();
 			return currentSession;
 		}
 
@@ -535,9 +668,9 @@ public final class AimSessionController {
 		rec.summary = AimMath.computeSummary(rec.swings, sens, config.mouseDpi, rec.weaponCooldownMs);
 		sessions.addFirst(rec);
 		currentSession = rec;
-		// Keep up to MAX_SAVED_SESSIONS recent sessions in memory and on disk.
 		pruneOldSessions();
-		persistSession(rec);
+		persistSessionNow(rec);
+		bumpDataVersion();
 		return rec;
 	}
 
@@ -622,10 +755,7 @@ public final class AimSessionController {
 
 		// Read-only strafe vector relative to player's horizontal look-right direction (MC yaw 0 = +Z, right = -X)
 		Vec3 vel = player.getDeltaMovement();
-		double yawRad = Math.toRadians(player.getYRot());
-		double rightX = -Math.cos(yawRad);
-		double rightZ = -Math.sin(yawRad);
-		double lateral = vel.x * rightX + vel.z * rightZ;
+		double lateral = AimGeometry.lateralStrafe(player.getYRot(), vel.x, vel.z);
 		if (Math.abs(lateral) >= 0.04) {
 			ps.wasStrafing = true;
 			ps.strafeDir = lateral > 0 ? 1 : -1;
@@ -638,29 +768,39 @@ public final class AimSessionController {
 		double maxReach = player.entityInteractionRange();
 		ps.maxReachBlocks = (float) maxReach;
 
+		boolean inSpecOrCreativeMatch = inSpecOrCreative;
+		boolean matchActiveNow = matchGate.effectiveState(true, inSpecOrCreativeMatch, config, nowMs) == MatchState.IN_MATCH;
+
 		if (hr instanceof EntityHitResult ehr && ehr.getEntity() instanceof LivingEntity target) {
 			ps.targetRef = new WeakReference<>(target);
 			ps.initialHurtTime = target.hurtTime;
 			ps.validPvpTarget = isValidCombatTarget(mc, target, config);
 			ps.likelyNpc = isLikelyLobbyNpc(mc, target);
-			if (target instanceof Player p && !ps.likelyNpc) {
+			// Privacy/fair-play: NEVER leak an invisible player's identity into session metadata!
+			if (target instanceof Player p && !ps.likelyNpc && !p.isInvisible()) {
 				ps.targetPlayerName = p.getName().getString();
 			}
 
 			AABB box = target.getBoundingBox();
-			// C1: Aim at closest vertical point (eye-level) so optimal flat pitch≈0° aim has ~0° pitch error!
-			Vec3 aimPoint = closestVerticalPoint(eye, box);
-			float[] req = anglesTo(eye, aimPoint);
+			double aimY = AimGeometry.closestVerticalY(eye.y, box.minY, box.maxY);
+			Vec3 center = box.getCenter();
+			float[] req = AimGeometry.anglesTo(eye.x, eye.y, eye.z, center.x, aimY, center.z);
 			ps.hasTarget = true;
 			ps.deltaYawDeg = AimMath.round2(AimMath.wrapDeltaDeg(req[0], pYaw));
 			ps.deltaPitchDeg = AimMath.round2(pPitch - req[1]);
-			ps.targetDistBlocks = AimMath.round2(distanceToBox(eye, box));
+			ps.targetDistBlocks = AimMath.round2(AimGeometry.distanceToBox(
+					eye.x, eye.y, eye.z, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ
+			));
 			ps.nearestOppDistBlocks = ps.targetDistBlocks;
-			float[] hw = angularHalfSize(box, ps.targetDistBlocks);
-			ps.halfWidthDeg = hw[0];
-			ps.halfHeightDeg = hw[1];
+			float[] bounds = AimGeometry.asymmetricAngularBounds(
+					eye.x, eye.y, eye.z, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ
+			);
+			ps.halfWidthDeg = bounds[0];
+			ps.halfHeightDeg = AimGeometry.signedPitchBound(ps.deltaPitchDeg, bounds[1], bounds[2]);
 
-			boolean blockingFront = target.isBlocking() && isFacingAttacker(target, eye);
+			boolean blockingFront = target.isBlocking() && AimGeometry.isFacingAttackerHorizontal(
+					target.getYHeadRot(), target.getX(), target.getZ(), eye.x, eye.z
+			);
 			String lw = weaponId.toLowerCase(Locale.ROOT);
 			boolean isAxe = lw.contains("axe") && !lw.contains("pickaxe");
 			if (blockingFront && isAxe) {
@@ -690,25 +830,31 @@ public final class AimSessionController {
 		} else {
 			ps.verdict = Verdict.MISS;
 			ps.validPvpTarget = true;
-			ps.nearestOppDistBlocks = nearestValidOpponentDistance(mc, player, eye, 12.0, config);
-			// Strictly post-click geometry lookup to measure how far off the nearest opponent was.
-			LivingEntity nearest = findNearestFrontTarget(mc, player, eye, pYaw, pPitch, config);
+			// Post-click line-of-sight only! Inside active matches allow non-tablist practice bots.
+			ps.nearestOppDistBlocks = nearestValidOpponentDistance(mc, player, eye, 12.0, config, matchActiveNow);
+			LivingEntity nearest = findNearestFrontTarget(mc, player, eye, config, matchActiveNow);
 			if (nearest != null) {
 				AABB box = nearest.getBoundingBox();
-				Vec3 aimPoint = closestVerticalPoint(eye, box);
-				float[] req = anglesTo(eye, aimPoint);
+				double aimY = AimGeometry.closestVerticalY(eye.y, box.minY, box.maxY);
+				Vec3 center = box.getCenter();
+				float[] req = AimGeometry.anglesTo(eye.x, eye.y, eye.z, center.x, aimY, center.z);
 				ps.hasTarget = true;
 				ps.deltaYawDeg = AimMath.round2(AimMath.wrapDeltaDeg(req[0], pYaw));
 				ps.deltaPitchDeg = AimMath.round2(pPitch - req[1]);
-				ps.targetDistBlocks = AimMath.round2(distanceToBox(eye, box));
+				ps.targetDistBlocks = AimMath.round2(AimGeometry.distanceToBox(
+						eye.x, eye.y, eye.z, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ
+				));
 				ps.nearestOppDistBlocks = Math.min(ps.nearestOppDistBlocks, ps.targetDistBlocks);
-				float[] hw = angularHalfSize(box, ps.targetDistBlocks);
-				ps.halfWidthDeg = hw[0];
-				ps.halfHeightDeg = hw[1];
+				float[] bounds = AimGeometry.asymmetricAngularBounds(
+						eye.x, eye.y, eye.z, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ
+				);
+				ps.halfWidthDeg = bounds[0];
+				float pitchBound = AimGeometry.signedPitchBound(ps.deltaPitchDeg, bounds[1], bounds[2]);
+				ps.halfHeightDeg = pitchBound;
 
-				// M1: Use exact player.entityInteractionRange() instead of hardcoded 3.0f!
-				if (Math.abs(ps.deltaYawDeg) <= hw[0] * 1.15f
-						&& Math.abs(ps.deltaPitchDeg) <= hw[1] * 1.05f
+				// Exact asymmetric bounds so aiming over the head triggers VERTICAL_DRIFT, never OUT_OF_REACH!
+				if (Math.abs(ps.deltaYawDeg) <= bounds[0] * 1.15f
+						&& Math.abs(ps.deltaPitchDeg) <= pitchBound * 1.05f
 						&& ps.targetDistBlocks > (float) (maxReach - 0.08)
 						&& ps.targetDistBlocks <= 4.6f) {
 					ps.preReason = MissReason.OUT_OF_REACH;
@@ -734,23 +880,31 @@ public final class AimSessionController {
 		long nowMs = System.currentTimeMillis();
 		matchGate.pruneExpired(nowMs);
 
-		// Track world/level changes, death, pearl-safe teleports, incoming damage, and scoreboard.
+		// Track world/level changes, disconnects, death, pearl-safe teleports, incoming damage, and scoreboard.
 		if (mc.level != lastLevel) {
 			ClientLevel prev = lastLevel;
 			lastLevel = mc.level;
 			lastPlayerPos = null;
 			lastPlayerHurtTime = 0;
 			wasDead = false;
-			if (mc.level != null && prev != null) {
-				MatchGate.Transition trWorld = matchGate.onTeleportOrDeathOrWorldChange(true, "World changed", config, nowMs);
+			if (prev != null) {
 				pendingSwings.clear();
+				RotationBuffer.clear();
+				flushDirtySession();
+				MatchGate.Transition trWorld = matchGate.onTeleportOrDeathOrWorldChange(
+						true, mc.level != null ? "World changed" : "Disconnected", config, nowMs
+				);
 				syncSessionMeta(trWorld);
 			}
 		}
 
+		// Flush debounced session writes every PERSIST_DEBOUNCE_MS
+		if (dirtySession != null && dirtySinceMs > 0L && (nowMs - dirtySinceMs) >= PERSIST_DEBOUNCE_MS) {
+			flushDirtySession();
+		}
+
 		if (mc.player != null && mc.level != null) {
 			LocalPlayer player = mc.player;
-			liveNearestOpponentDist = nearestValidOpponentDistance(mc, player, player.getEyePosition(), 12.0, config);
 			liveMaxReach = (float) player.entityInteractionRange();
 			boolean inSpecOrCreative = false;
 			if (mc.gameMode != null) {
@@ -758,12 +912,12 @@ public final class AimSessionController {
 				inSpecOrCreative = (mode == GameType.SPECTATOR || mode == GameType.CREATIVE);
 			}
 
-			// Track read-only sprint resets (W-tap / S-tap) & jump-resets
-			if (!player.isSprinting()) {
+			// Track real W-tap / S-tap sprint resets via actual movement key release/S-tap (not vanilla attack() auto-unsprint!)
+			if (!mc.options.keyUp.isDown() || mc.options.keyDown.isDown()) {
 				sprintDroppedSinceLastHit = true;
 			}
 			boolean onGround = player.onGround();
-			if (!onGround && wasOnGround && lastPlayerDamagedMs > 0 && (nowMs - lastPlayerDamagedMs) <= 180L
+			if (!onGround && wasOnGround && lastPlayerDamagedMs > 0 && (nowMs - lastPlayerDamagedMs) <= 80L
 					&& mc.options.keyJump.isDown()
 					&& matchGate.effectiveState(true, inSpecOrCreative, config, nowMs) == MatchState.IN_MATCH
 					&& currentSession != null) {
@@ -771,6 +925,8 @@ public final class AimSessionController {
 				if (currentSession.summary != null) {
 					currentSession.summary.jumpResetCount = currentSession.jumpResetCount;
 				}
+				markSessionDirty(currentSession, nowMs);
+				bumpDataVersion();
 			}
 			wasOnGround = onGround;
 
@@ -782,12 +938,12 @@ public final class AimSessionController {
 			}
 			wasDead = dead;
 
-			// Pearl-safe teleport disarm (propagates transition!)
+			// Pearl-safe teleport disarm (strict lobby items so UHC/Hoplite compasses & books never kill a duel!)
 			Vec3 pos = player.position();
 			if (lastPlayerPos != null) {
 				double moved = pos.distanceTo(lastPlayerPos);
-				boolean lobbyWarp = (moved > 64.0 && !hasNearbyOpponent(mc, player, 12.0, config))
-						|| (moved > 24.0 && player.hurtTime == 0 && hasLobbyItemInHotbar(player));
+				boolean lobbyWarp = (moved > 96.0 && !hasNearbyOpponent(mc, player, 12.0, config, false))
+						|| (moved > 24.0 && player.hurtTime == 0 && hasStrictLobbyItemInHotbar(player));
 				if (lobbyWarp) {
 					MatchGate.Transition trTp = matchGate.onTeleportOrDeathOrWorldChange(false, "Teleported", config, nowMs);
 					syncSessionMeta(trTp);
@@ -795,14 +951,17 @@ public final class AimSessionController {
 			}
 			lastPlayerPos = pos;
 
-			// Incoming damage tracking & auto-arm (works even while on fire!)
+			// Incoming melee damage tracking (filters out stationary fire/lava ticks that otherwise reset combos!)
 			int ht = player.hurtTime;
 			if (ht > lastPlayerHurtTime && ht >= 7) {
-				lastPlayerDamagedMs = nowMs;
-				tookDamageSinceLastSwing = true;
-				if (player.fallDistance < 2.5f) {
-					boolean oppNear = hasNearbyOpponent(mc, player, 6.5, config);
-					List<SwingRecord> flushed = matchGate.onPlayerDamaged(oppNear, inSpecOrCreative, config, nowMs);
+				boolean inMatchNow = matchGate.effectiveState(true, inSpecOrCreative, config, nowMs) == MatchState.IN_MATCH;
+				boolean oppNear = hasNearbyOpponent(mc, player, 6.5, config, inMatchNow);
+				boolean likelyEnvTick = player.isInLava()
+						|| (player.isOnFire() && player.onGround() && player.getDeltaMovement().y <= 0.08);
+				if (oppNear && player.fallDistance < 2.5f && !likelyEnvTick) {
+					lastPlayerDamagedMs = nowMs;
+					tookDamageSinceLastSwing = true;
+					List<SwingRecord> flushed = matchGate.onPlayerDamaged(true, inSpecOrCreative, config, nowMs);
 					if (!flushed.isEmpty()) {
 						commitSwings(mc, currentSession, flushed, currentSession != null ? currentSession.weaponCooldownMs : 625.0f);
 					}
@@ -841,7 +1000,6 @@ public final class AimSessionController {
 				syncSessionMeta(tr);
 			}
 		} else {
-			liveNearestOpponentDist = Float.POSITIVE_INFINITY;
 			liveMaxReach = 3.0f;
 		}
 
@@ -860,7 +1018,9 @@ public final class AimSessionController {
 		while (!pendingSwings.isEmpty()) {
 			PendingSwing head = pendingSwings.getFirst();
 			long elapsedNs = nowNs - head.clickNs;
-			boolean waitForHurt = head.verdict != Verdict.MISS || head.preReason == MissReason.IFRAME_WASTE;
+			boolean waitForHurt = head.verdict != Verdict.MISS
+					|| head.preReason == MissReason.IFRAME_WASTE
+					|| head.preReason == MissReason.SHIELD_BLOCKED;
 			boolean ready = elapsedNs >= 160_000_000L
 					&& (!waitForHurt || head.hurtConfirmed || head.targetRef == null || elapsedNs >= 240_000_000L);
 			if (!ready) break;
@@ -870,21 +1030,23 @@ public final class AimSessionController {
 					ps.clickNs - 250_000_000L,
 					ps.clickNs + 155_000_000L
 			);
+			Verdict effectiveVerdict = ps.verdict;
+			MissReason effectivePre = ps.preReason;
+			// If server confirmed damage on a fire-tick/ping IFRAME_WASTE or custom-delay SHIELD_BLOCKED swing, upgrade to HIT!
+			if ((ps.preReason == MissReason.IFRAME_WASTE || ps.preReason == MissReason.SHIELD_BLOCKED) && ps.hurtConfirmed) {
+				effectiveVerdict = Verdict.HIT;
+				effectivePre = null;
+			}
 			AimMath.TrajectoryAnalysis ta = AimMath.analyzeTrajectory(
-					samples, ps.clickNs, ps.cooldownPct, ps.verdict, ps.preReason,
+					samples, ps.clickNs, ps.cooldownPct, effectiveVerdict, effectivePre,
 					ps.hasTarget, ps.deltaYawDeg, ps.halfWidthDeg, ps.deltaPitchDeg, ps.halfHeightDeg
 			);
 
 			SwingRecord rec = new SwingRecord();
 			rec.id = UUID.randomUUID().toString();
 			rec.timestampMs = ps.timestampMs;
-			rec.verdict = ps.verdict;
+			rec.verdict = effectiveVerdict;
 			rec.missReason = ta.missReason;
-			// H1: If server confirmed damage on a fire-tick/ping IFRAME_WASTE swing, upgrade back to HIT!
-			if (ps.preReason == MissReason.IFRAME_WASTE && ps.hurtConfirmed) {
-				rec.verdict = Verdict.HIT;
-				rec.missReason = null;
-			}
 			rec.deltaYawDeg = ps.deltaYawDeg;
 			rec.deltaPitchDeg = ps.deltaPitchDeg;
 			rec.targetDistanceBlocks = ps.targetDistBlocks;
@@ -919,9 +1081,9 @@ public final class AimSessionController {
 			rec.weaponItemId = ps.weaponItemId;
 			rec.trajectory = ta.trajectory;
 
-			boolean validTarget = ps.validPvpTarget && (!ps.likelyNpc || ps.hurtConfirmed);
+			boolean validTarget = ps.validPvpTarget && (!ps.likelyNpc || ps.hurtConfirmed || ps.shieldBreak);
 			List<SwingRecord> committed = matchGate.filterSwing(
-					rec, ps.inSpecOrCreative, ps.hurtConfirmed, ps.holdingLobbyItem, validTarget,
+					rec, ps.inSpecOrCreative, ps.hurtConfirmed || ps.shieldBreak, ps.holdingLobbyItem, validTarget,
 					ps.nearestOppDistBlocks, ps.maxReachBlocks, ps.holdingUtilityItem, config, nowMs
 			);
 			if (!committed.isEmpty()) {
@@ -978,13 +1140,18 @@ public final class AimSessionController {
 				autoNameSession(target);
 			}
 		}
+		if (target.swings.size() >= MAX_SWINGS_PER_SESSION) {
+			flushDirtySession();
+			target = startNewSession(null);
+		}
 		target.swings.addAll(committed);
 		double sens = target.mcSensPct != null
 				? target.mcSensPct / 200.0
 				: ((mc != null && mc.options != null) ? mc.options.sensitivity().get() : 0.5);
 		target.summary = AimMath.computeSummary(target.swings, sens, config.mouseDpi, target.weaponCooldownMs);
 		target.summary.jumpResetCount = target.jumpResetCount;
-		persistSession(target);
+		markSessionDirty(target, System.currentTimeMillis());
+		bumpDataVersion();
 	}
 
 	private void syncSessionMeta(MatchGate.Transition tr) {
@@ -1005,11 +1172,13 @@ public final class AimSessionController {
 				metaChanged = true;
 			}
 			if (metaChanged) {
-				persistSession(currentSession);
+				markSessionDirty(currentSession, System.currentTimeMillis());
+				bumpDataVersion();
 			}
 		}
 
 		if (tr == MatchGate.Transition.LEFT_MATCH) {
+			flushDirtySession();
 			maybeSendPostMatchDebrief(Minecraft.getInstance());
 		}
 
@@ -1038,7 +1207,7 @@ public final class AimSessionController {
 		return false;
 	}
 
-	private static boolean hasNearbyOpponent(Minecraft mc, LocalPlayer player, double radius, AimConfig cfg) {
+	private static boolean hasNearbyOpponent(Minecraft mc, LocalPlayer player, double radius, AimConfig cfg, boolean allowNonTabBots) {
 		AABB box = player.getBoundingBox().inflate(radius);
 		boolean allowMobs = cfg.allowPvEMobs || mc.hasSingleplayerServer();
 		List<Entity> list = mc.level.getEntities(player, box, e ->
@@ -1046,18 +1215,20 @@ public final class AimSessionController {
 						&& le != player
 						&& le.isAlive()
 						&& !le.isInvisible()
+						&& !le.isSpectator()
 						&& !isNonCombatEntity(le)
+						&& (allowNonTabBots || !isLikelyLobbyNpc(mc, le))
 						&& (le instanceof Player || allowMobs)
 		);
 		return !list.isEmpty();
 	}
 
-	private static boolean hasLobbyItemInHotbar(LocalPlayer player) {
+	private static boolean hasStrictLobbyItemInHotbar(LocalPlayer player) {
 		for (int i = 0; i < 9; i++) {
 			ItemStack stack = player.getInventory().getItem(i);
 			if (!stack.isEmpty()) {
 				Identifier id = BuiltInRegistries.ITEM.getKey(stack.getItem());
-				if (id != null && MatchGate.isLobbyItem(id.toString())) {
+				if (id != null && MatchGate.isStrictLobbyItem(id.toString())) {
 					return true;
 				}
 			}
@@ -1065,7 +1236,9 @@ public final class AimSessionController {
 		return false;
 	}
 
-	private static float nearestValidOpponentDistance(Minecraft mc, LocalPlayer player, Vec3 eye, double maxRadius, AimConfig cfg) {
+	private static float nearestValidOpponentDistance(
+			Minecraft mc, LocalPlayer player, Vec3 eye, double maxRadius, AimConfig cfg, boolean allowNonTabBots
+	) {
 		AABB box = player.getBoundingBox().inflate(maxRadius);
 		boolean allowMobs = cfg.allowPvEMobs || mc.hasSingleplayerServer();
 		List<Entity> list = mc.level.getEntities(player, box, e ->
@@ -1073,25 +1246,32 @@ public final class AimSessionController {
 						&& le != player
 						&& le.isAlive()
 						&& !le.isInvisible()
+						&& !le.isSpectator()
 						&& !isNonCombatEntity(le)
-						&& !isLikelyLobbyNpc(mc, le)
+						&& (allowNonTabBots || !isLikelyLobbyNpc(mc, le))
 						&& (le instanceof Player || allowMobs)
+						&& player.hasLineOfSight(le)
 		);
 		float best = Float.POSITIVE_INFINITY;
 		for (Entity e : list) {
-			float d = distanceToBox(eye, e.getBoundingBox());
+			AABB b = e.getBoundingBox();
+			float d = AimGeometry.distanceToBox(eye.x, eye.y, eye.z, b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ);
 			if (d < best) best = d;
 		}
 		return best;
 	}
 
-	private static LivingEntity findNearestFrontTarget(Minecraft mc, LocalPlayer player, Vec3 eye, float pYaw, float pPitch, AimConfig cfg) {
+	private static LivingEntity findNearestFrontTarget(
+			Minecraft mc, LocalPlayer player, Vec3 eye, AimConfig cfg, boolean allowNonTabBots
+	) {
 		Vec3 look = player.getLookAngle();
 		AABB search = player.getBoundingBox().inflate(5.8);
 		List<Entity> candidates = mc.level.getEntities(player, search, e ->
-				e instanceof LivingEntity le && le.isAlive() && !le.isInvisible() && !isNonCombatEntity(le)
-						&& !isLikelyLobbyNpc(mc, le)
+				e instanceof LivingEntity le && le.isAlive() && !le.isInvisible() && !le.isSpectator()
+						&& !isNonCombatEntity(le)
+						&& (allowNonTabBots || !isLikelyLobbyNpc(mc, le))
 						&& isValidCombatTarget(mc, le, cfg)
+						&& player.hasLineOfSight(le)
 		);
 		LivingEntity best = null;
 		double bestScore = Double.MAX_VALUE;
@@ -1101,8 +1281,7 @@ public final class AimSessionController {
 			double dist = to.length();
 			if (dist < 0.3 || dist > 5.8) continue;
 			double dot = look.dot(to.normalize());
-			if (dot < 0.65) continue;
-			// Prioritize players over mobs.
+			if (dot < 0.25) continue; // ~75.5° cone catches wide close-range whiffs!
 			double score = dist * (1.25 - dot) * (le instanceof Player ? 0.5 : 1.0);
 			if (score < bestScore) {
 				bestScore = score;
@@ -1110,45 +1289,6 @@ public final class AimSessionController {
 			}
 		}
 		return best;
-	}
-
-	private static float[] anglesTo(Vec3 from, Vec3 to) {
-		double dx = to.x - from.x;
-		double dy = to.y - from.y;
-		double dz = to.z - from.z;
-		double horiz = Math.hypot(dx, dz);
-		float yaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
-		float pitch = (float) (-Math.toDegrees(Math.atan2(dy, horiz)));
-		return new float[] { yaw, pitch };
-	}
-
-	private static float distanceToBox(Vec3 p, AABB b) {
-		double cx = Math.max(b.minX, Math.min(p.x, b.maxX));
-		double cy = Math.max(b.minY, Math.min(p.y, b.maxY));
-		double cz = Math.max(b.minZ, Math.min(p.z, b.maxZ));
-		return (float) p.distanceTo(new Vec3(cx, cy, cz));
-	}
-
-	private static float[] angularHalfSize(AABB box, float dist) {
-		float d = Math.max(0.6f, dist);
-		float hw = (float) Math.toDegrees(Math.atan2((box.maxX - box.minX) * 0.5, d));
-		float hh = (float) Math.toDegrees(Math.atan2((box.maxY - box.minY) * 0.5, d));
-		return new float[] { Math.max(3.0f, Math.min(28.0f, hw)), Math.max(5.0f, Math.min(40.0f, hh)) };
-	}
-
-	/** C1: Closest vertical point on target AABB to attacker eye height (optimal flat PvP aim = 0° pitch). */
-	private static Vec3 closestVerticalPoint(Vec3 eye, AABB box) {
-		Vec3 center = box.getCenter();
-		double clampedY = Math.max(box.minY + 0.12, Math.min(box.maxY - 0.12, eye.y));
-		return new Vec3(center.x, clampedY, center.z);
-	}
-
-	private static boolean isFacingAttacker(LivingEntity target, Vec3 attackerEye) {
-		// H1: Vanilla horizontal 180-degree XZ shield arc (dotXZ > 0.0).
-		Vec3 look = target.getLookAngle();
-		Vec3 toAttacker = attackerEye.subtract(target.getEyePosition());
-		double dotXZ = look.x * toAttacker.x + look.z * toAttacker.z;
-		return dotXZ > 0.0;
 	}
 
 	public synchronized double currentMcSensInternal() {
@@ -1265,7 +1405,9 @@ public final class AimSessionController {
 		rec.summary = AimMath.computeSummary(rec.swings, currentMcSensInternal(), config.mouseDpi, rec.weaponCooldownMs);
 		sessions.addFirst(rec);
 		currentSession = rec;
-		persistSession(rec);
+		pruneOldSessions();
+		persistSessionNow(rec);
+		bumpDataVersion();
 		return rec;
 	}
 }
